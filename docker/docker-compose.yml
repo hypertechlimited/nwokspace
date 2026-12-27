@@ -1,0 +1,45 @@
+# nWokspace Self-Hosted Stack (PWA + PocketBase Relay + Coturn TURN + Caddy TLS)
+# Deploy with: docker compose up -d
+services:
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      - DOMAIN=${DOMAIN:-workspace.example.com}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ../dist:/srv/nwokspace:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - pocketbase
+
+  pocketbase:
+    image: ghcr.io/muchobien/pocketbase:latest
+    restart: unless-stopped
+    command: ["serve", "--http=0.0.0.0:8090"]
+    volumes:
+      - pb_data:/pb_data
+
+  coturn:
+    image: coturn/coturn:latest
+    restart: unless-stopped
+    network_mode: host
+    command:
+      - -n
+      - --log-file=stdout
+      - --listening-port=3478
+      - --tls-listening-port=5349
+      - --realm=${DOMAIN:-workspace.example.com}
+      - --use-auth-secret
+      - --static-auth-secret=${TURN_STATIC_SECRET}
+      - --no-multicast-peers
+      - --fingerprint
+
+volumes:
+  caddy_data:
+  caddy_config:
+  pb_data:
