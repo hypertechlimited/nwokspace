@@ -39,7 +39,7 @@ jobs:
         run: npm run build && npm run build:server
 
       - name: Validate self-host Compose configuration
-        run: docker compose -f self-host/docker-compose.yml config
+        run: docker compose --env-file self-host/.env.example -f self-host/docker-compose.yml config -q
 
       - name: Install Playwright Chromium
         run: npx playwright install --with-deps chromium
