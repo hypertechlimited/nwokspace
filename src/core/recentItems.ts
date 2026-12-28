@@ -1,10 +1,12 @@
 /**
  * @file recentItems.ts
- * @description Tracks recently visited workspace items in localStorage for
- * the universal Command Palette (Cmd/Ctrl+K).
+ * @description Vault-scoped runtime-only recent items tracker for the Command Palette.
+ * Never persists document titles, contact handles, or thread previews to plaintext
+ * localStorage; automatically wiped whenever the vault locks or switches.
  */
 
 import type { WorkspaceModule } from './types';
+import { getActiveVaultId } from './vaultScope';
 
 export interface RecentItemEntry {
   id: string;
@@ -15,31 +17,45 @@ export interface RecentItemEntry {
   visitedAt: number;
 }
 
-const STORAGE_KEY = 'nw-recent-items-v1';
+const LEGACY_STORAGE_KEY = 'nw-recent-items-v1';
 const MAX_ITEMS = 8;
 
-export function getRecentItems(): RecentItemEntry[] {
+const recentsByVault = new Map<string, RecentItemEntry[]>();
+
+function purgeLegacyLocalStorageEntry(): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.slice(0, MAX_ITEMS) : [];
+    window.localStorage.removeItem(LEGACY_STORAGE_KEY);
   } catch {
-    return [];
+    // Ignore storage access errors in restricted iframes
   }
 }
 
-export function recordRecentItem(entry: Omit<RecentItemEntry, 'visitedAt'>): void {
-  try {
-    const existing = getRecentItems().filter(
-      (item) => !(item.kind === entry.kind && item.id === entry.id)
-    );
-    const next: RecentItemEntry[] = [
-      { ...entry, visitedAt: Date.now() },
-      ...existing,
-    ].slice(0, MAX_ITEMS);
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
-  } catch {
-    // Ignore storage quota errors in private windows
+export function getRecentItems(vaultId = getActiveVaultId()): RecentItemEntry[] {
+  purgeLegacyLocalStorageEntry();
+  return [...(recentsByVault.get(vaultId) ?? [])];
+}
+
+export function recordRecentItem(
+  entry: Omit<RecentItemEntry, 'visitedAt'>,
+  vaultId = getActiveVaultId()
+): void {
+  purgeLegacyLocalStorageEntry();
+  const existing = (recentsByVault.get(vaultId) ?? []).filter(
+    (item) => !(item.kind === entry.kind && item.id === entry.id)
+  );
+  const next: RecentItemEntry[] = [
+    { ...entry, visitedAt: Date.now() },
+    ...existing,
+  ].slice(0, MAX_ITEMS);
+  recentsByVault.set(vaultId, next);
+}
+
+export function clearRecentItems(vaultId?: string): void {
+  purgeLegacyLocalStorageEntry();
+  if (vaultId) {
+    recentsByVault.delete(vaultId);
+  } else {
+    recentsByVault.clear();
   }
 }

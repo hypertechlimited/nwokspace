@@ -1,0 +1,87 @@
+# Afno Workspace Supported Self-Hosted Stack (Authoritative Express + SQLite WAL + Caddy TLS + optional Coturn TURN)
+# Quick start: ./setup.sh
+# Manual start: cp .env.example .env && docker compose up -d --build
+# With TURN relay: docker compose --profile turn up -d --build
+# Note: Before production deployment, replace floating minor tags with reviewed image @sha256 digests.
+
+services:
+  afno-sync:
+    build:
+      context: ..
+      dockerfile: self-host/Dockerfile
+    container_name: afno-sync
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      - AFNO_DATA_DIR=/data
+      - AFNO_DB_PATH=/data/afno.sqlite
+      - AFNO_SQLITE_SYNC=FULL
+      - AFNO_REQUIRE_AUTH=true
+    volumes:
+      - afno_data:/data
+    expose:
+      - "3000"
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/v1/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: afno-caddy
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      - AFNO_DOMAIN=${AFNO_DOMAIN:-localhost}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      afno-sync:
+        condition: service_healthy
+
+  coturn:
+    image: coturn/coturn:4.6-alpine
+    container_name: afno-coturn
+    profiles: ["turn"]
+    restart: unless-stopped
+    network_mode: host
+    security_opt:
+      - no-new-privileges:true
+    command:
+      - -n
+      - --log-file=stdout
+      - --listening-port=3478
+      - --tls-listening-port=5349
+      - --realm=${AFNO_DOMAIN:-localhost}
+      - --use-auth-secret
+      - --static-auth-secret=${TURN_STATIC_SECRET:-}
+      - --no-multicast-peers
+      - --fingerprint
+
+volumes:
+  afno_data:
+  caddy_data:
+  caddy_config:

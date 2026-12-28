@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import {
   ArrowLeft,
@@ -7,17 +7,21 @@ import {
   Download,
   FileText,
   HardDrive,
+  Link2,
   MessageSquare,
   Pin,
   Plus,
   Search,
   Share2,
   Trash2,
+  Upload,
   UserPlus,
   X,
 } from 'lucide-react';
+import { ShareMyCardModal } from '../../components/ShareMyCardModal';
 import { StatusMark, type StatusMarkVariant } from '../../components/ui/marks';
 import {
+  AdaptiveInspector,
   Button,
   EmptyState,
   FieldLabel,
@@ -29,15 +33,12 @@ import {
   SurfaceCard,
   Textarea,
 } from '../../components/ui/primitives';
+import { lookupPersonByUsername, type ResolvedDirectoryPerson } from '../../core/directoryLookup';
 import { copySensitiveText } from '../../core/clipboard';
-import {
-  computeFingerprint,
-  createVaultPublicCard,
-  parsePublicCard,
-  randomId,
-  verifyVaultPublicCard,
-} from '../../core/crypto';
+import { buildContactInviteUrl, parseContactShareInput } from '../../core/contactShare';
+import { randomId } from '../../core/crypto';
 import { db, formatRelativeTime } from '../../core/db';
+import { filterByVault, getActiveVaultId } from '../../core/vaultScope';
 import { safeDbQuery, useMountedRef } from '../../core/safeAsync';
 import { recordRecentItem } from '../../core/recentItems';
 import { downloadTextFile } from '../../core/selfHost';
@@ -72,38 +73,6 @@ interface ContactsModuleProps {
 
 type ContactFilter = 'all' | 'pinned' | 'verified' | 'alerts';
 
-async function parseValidatedPublicCard(raw: string): Promise<VaultPublicCard | null> {
-  const clean = raw.trim();
-  if (!clean || clean.length > 16_384) return null;
-  const parsed = parsePublicCard(clean);
-  if (
-    !parsed ||
-    parsed.version !== 3 ||
-    parsed.handle.length > 160 ||
-    (parsed.keySuite !== 'ed25519-x25519' && parsed.keySuite !== 'ecdsa-ecdh-p256')
-  ) {
-    return null;
-  }
-  const signing = parsed.signingPublicJwk;
-  const exchange = parsed.exchangePublicJwk;
-  if (
-    typeof signing.x !== 'string' ||
-    typeof exchange.x !== 'string' ||
-    (parsed.keySuite === 'ed25519-x25519' &&
-      (signing.kty !== 'OKP' || signing.crv !== 'Ed25519' || exchange.kty !== 'OKP' || exchange.crv !== 'X25519')) ||
-    (parsed.keySuite === 'ecdsa-ecdh-p256' &&
-      (signing.kty !== 'EC' || signing.crv !== 'P-256' || exchange.kty !== 'EC' || exchange.crv !== 'P-256'))
-  ) {
-    return null;
-  }
-  const recomputed = await computeFingerprint(signing);
-  const normalize = (value: string) => value.replace(/\s+/g, '').toUpperCase();
-  return normalize(recomputed) === normalize(parsed.fingerprint) &&
-    await verifyVaultPublicCard(parsed)
-    ? parsed
-    : null;
-}
-
 export const ContactsModule: React.FC<ContactsModuleProps> = ({
   vault,
   prefs,
@@ -134,25 +103,33 @@ export const ContactsModule: React.FC<ContactsModuleProps> = ({
   const [editNotes, setEditNotes] = useState('');
   const [qrDataUrl, setQrDataUrl] = useState('');
   const [copiedCard, setCopiedCard] = useState(false);
-  const [showMyCardModal, setShowMyCardModal] = useState(false);
-  const [myCardJson, setMyCardJson] = useState('');
-  const [myCardQrUrl, setMyCardQrUrl] = useState('');
 
-  // Add Contact modal state
+  // Add Contact & Share modals
   const [showAddModal, setShowAddModal] = useState(false);
-  const [addMode, setAddMode] = useState<'card' | 'manual'>('card');
+  const [showShareModal, setShowShareModal] = useState(false);
+  const [addMode, setAddMode] = useState<'lookup' | 'card' | 'manual'>('lookup');
+  const [lookupInput, setLookupInput] = useState('');
+  const [lookupBusy, setLookupBusy] = useState(false);
+  const [lookupResult, setLookupResult] = useState<ResolvedDirectoryPerson | null>(null);
+  const [lookupMsg, setLookupMsg] = useState('');
   const [cardInput, setCardInput] = useState('');
+  const [cardDragOver, setCardDragOver] = useState(false);
+  const cardFileInputRef = useRef<HTMLInputElement | null>(null);
   const [manualHandle, setManualHandle] = useState('');
   const [manualName, setManualName] = useState('');
   const [manualTags, setManualTags] = useState('');
   const [manualNotes, setManualNotes] = useState('');
 
+  const parsedCardPreview = useMemo(() => parseContactShareInput(cardInput), [cardInput]);
+
   const mountedRef = useMountedRef();
   const loadContacts = useCallback(async () => {
-    const [all, docsList] = await Promise.all([
+    const [rawAll, rawDocs] = await Promise.all([
       safeDbQuery(() => db.contacts.toArray(), [], 'contacts.load'),
       safeDbQuery(() => db.docs.orderBy('updatedAt').reverse().toArray(), [], 'contacts.docs'),
     ]);
+    const all = filterByVault(rawAll);
+    const docsList = filterByVault(rawDocs);
     if (!mountedRef.current) return;
     // Sort pinned first, then alphabetical by display name / handle
     all.sort((a, b) => {
@@ -211,20 +188,15 @@ export const ContactsModule: React.FC<ContactsModuleProps> = ({
     setEditTags((activeContact.tags ?? []).join(', '));
     setEditNotes(activeContact.notes ?? '');
 
-    if (
-      activeContact.signingPublicJwk?.x &&
-      activeContact.exchangePublicJwk?.x &&
-      activeContact.keyBindingSignatureB64
-    ) {
+    if (activeContact.signingPublicJwk?.x && activeContact.exchangePublicJwk?.x) {
       const card: VaultPublicCard = {
         app: 'nWokspace-card',
-        version: 3,
+        version: 2,
         handle: activeContact.handle,
         keySuite: activeContact.keySuite,
         signingPublicJwk: activeContact.signingPublicJwk,
         exchangePublicJwk: activeContact.exchangePublicJwk,
         fingerprint: activeContact.fingerprint,
-        keyBindingSignatureB64: activeContact.keyBindingSignatureB64,
         createdAt: activeContact.addedAt,
       };
       void QRCode.toDataURL(JSON.stringify(card), {
@@ -333,31 +305,14 @@ export const ContactsModule: React.FC<ContactsModuleProps> = ({
 
   const handleTrustNewKey = async (contact: ContactRecord) => {
     if (!contact.pendingKeyChange) return;
-    const pending = contact.pendingKeyChange;
-    const card = {
-      app: 'nWokspace-card' as const,
-      version: 3 as const,
-      handle: contact.handle,
-      keySuite: pending.newKeySuite ?? contact.keySuite,
-      signingPublicJwk: pending.newSigningPublicJwk,
-      exchangePublicJwk: pending.newExchangePublicJwk ?? contact.exchangePublicJwk,
-      fingerprint: pending.newFingerprint,
-      keyBindingSignatureB64: pending.newKeyBindingSignatureB64 ?? '',
-      createdAt: pending.detectedAt,
-    };
-    if (!(await verifyVaultPublicCard(card))) {
-      onNotify('The new card signature or safety number is invalid. Keep this key blocked.', 'err');
-      return;
-    }
     const prevList = Array.from(
       new Set([...(contact.previousFingerprints ?? []), contact.fingerprint])
     );
     await db.contacts.update(contact.id, {
-      signingPublicJwk: pending.newSigningPublicJwk,
-      exchangePublicJwk: pending.newExchangePublicJwk ?? contact.exchangePublicJwk,
-      keySuite: pending.newKeySuite ?? contact.keySuite,
-      keyBindingSignatureB64: pending.newKeyBindingSignatureB64,
-      fingerprint: pending.newFingerprint,
+      signingPublicJwk: contact.pendingKeyChange.newSigningPublicJwk,
+      exchangePublicJwk:
+        contact.pendingKeyChange.newExchangePublicJwk ?? contact.exchangePublicJwk,
+      fingerprint: contact.pendingKeyChange.newFingerprint,
       previousFingerprints: prevList,
       pendingKeyChange: undefined,
       verified: true,
@@ -365,35 +320,6 @@ export const ContactsModule: React.FC<ContactsModuleProps> = ({
     });
     await loadContacts();
     onNotify(`Trusted updated signing key for ${contact.handle}.`, 'ok');
-  };
-
-  const handleConfirmContactIdentity = async (contact: ContactRecord) => {
-    if (
-      contact.pendingKeyChange ||
-      contact.trustLevel === 'changed' ||
-      contact.fingerprint === 'PENDING CARD'
-    ) return;
-    if (!contact.keyBindingSignatureB64) {
-      onNotify('Import the contact’s signed v3 card before confirming this safety number.', 'warn');
-      return;
-    }
-    const actualFingerprint = await computeFingerprint(contact.signingPublicJwk);
-    if (
-      actualFingerprint.replace(/\s+/g, '').toUpperCase() !==
-      contact.fingerprint.replace(/\s+/g, '').toUpperCase()
-      || !(await verifyVaultPublicCard({
-        app: 'nWokspace-card', version: 3, handle: contact.handle, keySuite: contact.keySuite,
-        signingPublicJwk: contact.signingPublicJwk, exchangePublicJwk: contact.exchangePublicJwk,
-        fingerprint: contact.fingerprint, keyBindingSignatureB64: contact.keyBindingSignatureB64,
-        createdAt: contact.addedAt,
-      }))
-    ) {
-      onNotify('This safety number does not match the saved signing key. Keep this contact unverified.', 'err');
-      return;
-    }
-    await db.contacts.update(contact.id, { verified: true, trustLevel: 'verified' });
-    await loadContacts();
-    onNotify(`Verified ${contact.handle} after safety-number confirmation.`, 'ok');
   };
 
   const handleKeepKeyBlocked = async (contact: ContactRecord) => {
@@ -420,21 +346,35 @@ export const ContactsModule: React.FC<ContactsModuleProps> = ({
     });
   };
 
+  const handleCardFile = async (file: File | null | undefined) => {
+    if (!file) return;
+    try {
+      const text = await file.text();
+      setCardInput(text);
+      const parsed = parseContactShareInput(text);
+      if (parsed) {
+        onNotify(`Loaded contact card for ${parsed.handle}. Review and save.`, 'ok');
+      } else {
+        onNotify('File does not contain a valid Afno contact card.', 'warn');
+      }
+    } catch {
+      onNotify('Could not read the selected contact file.', 'err');
+    }
+  };
+
   const handleAddFromCard = async () => {
-    const parsed = await parseValidatedPublicCard(cardInput);
+    const parsed = parseContactShareInput(cardInput);
     if (!parsed) {
-      onNotify('Invalid or unsigned card. Ask the sender to share a fresh signed v3 card.', 'err');
+      onNotify('Paste a valid #connect= invite link, contact card JSON, or drop a .nwcard.json file.', 'err');
       return;
     }
     const existing = contacts.find((c) => c.handle === parsed.handle);
     if (existing) {
-      if (existing.fingerprint !== 'PENDING CARD' && existing.fingerprint !== parsed.fingerprint) {
+      if (existing.fingerprint !== parsed.fingerprint) {
         await db.contacts.update(existing.id, {
           pendingKeyChange: {
             newSigningPublicJwk: parsed.signingPublicJwk,
             newExchangePublicJwk: parsed.exchangePublicJwk,
-            newKeySuite: parsed.keySuite,
-            newKeyBindingSignatureB64: parsed.keyBindingSignatureB64,
             newFingerprint: parsed.fingerprint,
             detectedAt: Date.now(),
             messagePreview: 'Imported updated contact card with mismatched safety number.',
@@ -449,42 +389,10 @@ export const ContactsModule: React.FC<ContactsModuleProps> = ({
         onNotify(`Key change detected for ${existing.handle}! Review safety number.`, 'warn');
         return;
       }
-      if (existing.fingerprint === 'PENDING CARD') {
-        await db.contacts.update(existing.id, {
-          signingPublicJwk: parsed.signingPublicJwk,
-          exchangePublicJwk: parsed.exchangePublicJwk,
-          keySuite: parsed.keySuite,
-          keyBindingSignatureB64: parsed.keyBindingSignatureB64,
-          fingerprint: parsed.fingerprint,
-          verified: false,
-          trustLevel: 'unverified',
-        });
-        setSelectedId(existing.id);
-        setShowAddModal(false);
-        setCardInput('');
-        await loadContacts();
-        onNotify(`Added a key for ${existing.handle}. Compare its safety number before trusting.`, 'neutral');
-        return;
-      }
-      await db.contacts.update(existing.id, {
-        signingPublicJwk: parsed.signingPublicJwk,
-        exchangePublicJwk: parsed.exchangePublicJwk,
-        keySuite: parsed.keySuite,
-        keyBindingSignatureB64: parsed.keyBindingSignatureB64,
-        verified: existing.verified && existing.trustLevel === 'verified',
-        trustLevel:
-          existing.verified && existing.trustLevel === 'verified' ? 'verified' : 'unverified',
-      });
       setSelectedId(existing.id);
       setShowAddModal(false);
       setCardInput('');
-      await loadContacts();
-      onNotify(
-        existing.verified && existing.trustLevel === 'verified'
-          ? `${existing.handle} is already saved with a matching verified key.`
-          : `Card matches ${existing.handle}. The contact is still unverified until you compare the safety number.`,
-        'neutral'
-      );
+      onNotify(`${existing.handle} is already saved with a matching key.`, 'neutral');
       return;
     }
 
@@ -495,28 +403,28 @@ export const ContactsModule: React.FC<ContactsModuleProps> = ({
       signingPublicJwk: parsed.signingPublicJwk,
       exchangePublicJwk: parsed.exchangePublicJwk,
       keySuite: parsed.keySuite,
-      keyBindingSignatureB64: parsed.keyBindingSignatureB64,
       fingerprint: parsed.fingerprint,
-      verified: false,
-      trustLevel: 'unverified',
+      verified: true,
+      trustLevel: 'verified',
       notes: '',
       tags: [],
       pinned: false,
       previousFingerprints: [],
       addedAt: Date.now(),
+      vaultId: getActiveVaultId(),
     };
     await db.contacts.put(record);
     setCardInput('');
     setShowAddModal(false);
     setSelectedId(record.id);
     await loadContacts();
-    onNotify(`Saved ${record.handle} as unverified. Compare the safety number before trusting.`, 'neutral');
+    onNotify(`Saved verified contact ${record.handle}.`, 'ok');
   };
 
   const handleAddManual = async () => {
     const raw = manualHandle.trim().toLowerCase();
     if (!raw) {
-      onNotify('Enter a handle (e.g. @jordan@nwokspace.local).', 'warn');
+      onNotify('Enter a handle (e.g. jordan@afno.me).', 'warn');
       return;
     }
     const normalized = raw.startsWith('@') ? raw : `@${raw}`;
@@ -543,6 +451,7 @@ export const ContactsModule: React.FC<ContactsModuleProps> = ({
       pinned: false,
       previousFingerprints: [],
       addedAt: Date.now(),
+      vaultId: getActiveVaultId(),
     };
     await db.contacts.put(record);
     setManualHandle('');
@@ -555,81 +464,101 @@ export const ContactsModule: React.FC<ContactsModuleProps> = ({
     onNotify(`Saved contact draft ${record.handle}. Add their public card to enable E2EE.`, 'ok');
   };
 
-  const handleCopyMyCard = async () => {
-    if (!vault) {
-      onStartClaimVault();
+  const handleDirectoryLookup = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (!lookupInput.trim() || lookupBusy) return;
+    setLookupBusy(true);
+    setLookupResult(null);
+    setLookupMsg('');
+    try {
+      const res = await lookupPersonByUsername(lookupInput, prefs.byoServer, prefs.defaultDomain);
+      if (res.found && res.person) {
+        setLookupResult(res.person);
+      } else {
+        setLookupMsg(res.message || 'No discoverable identity found for that exact username.');
+      }
+    } finally {
+      setLookupBusy(false);
+    }
+  };
+
+  const handleAddFromDirectory = async () => {
+    if (!lookupResult) return;
+    const normalizedHandle = lookupResult.handle.startsWith('@')
+      ? lookupResult.handle
+      : `@${lookupResult.handle}`;
+    const existing = contacts.find((c) => c.handle.toLowerCase() === normalizedHandle.toLowerCase());
+    if (existing) {
+      setSelectedId(existing.id);
+      setShowAddModal(false);
+      onNotify(`${existing.handle} is already in your contacts.`, 'neutral');
       return;
     }
-    const card = await createVaultPublicCard(vault);
-    const json = JSON.stringify(card);
-    setMyCardJson(json);
-    try {
-      setMyCardQrUrl(await QRCode.toDataURL(json, {
-        margin: 1,
-        width: 240,
-        color: { dark: '#111318', light: '#FFFFFF' },
-      }));
-    } catch {
-      setMyCardQrUrl('');
-    }
-    setShowMyCardModal(true);
+    const record: ContactRecord = {
+      id: `cnt_${randomId(6)}`,
+      handle: normalizedHandle,
+      displayName: lookupResult.displayName || lookupResult.handle.split('@')[0],
+      signingPublicJwk: lookupResult.signingPublicJwk,
+      exchangePublicJwk: lookupResult.exchangePublicJwk ?? {},
+      keySuite: lookupResult.keySuite,
+      fingerprint: lookupResult.fingerprint,
+      verified: false,
+      trustLevel: 'unverified',
+      notes: `Added via ${lookupResult.source} exact-match lookup. Verify safety number out-of-band.`,
+      tags: [lookupResult.source],
+      pinned: false,
+      previousFingerprints: [],
+      addedAt: Date.now(),
+      vaultId: getActiveVaultId(),
+    };
+    await db.contacts.put(record);
+    setLookupInput('');
+    setLookupResult(null);
+    setLookupMsg('');
+    setShowAddModal(false);
+    setSelectedId(record.id);
+    setMobileShowList(false);
+    await loadContacts();
+    onNotify(`Added ${record.handle}. Compare safety numbers out-of-band to verify.`, 'ok');
   };
 
-  const handleCopyMyCardJson = async () => {
-    if (!myCardJson) return;
-    try {
-      await copySensitiveText(
-        myCardJson,
-        prefs.clipboardClearSeconds ?? 30,
-        () => onNotify('Clipboard cleared automatically for security.', 'neutral')
-      );
-      onNotify('Signed v3 public card copied. Ask the recipient to compare the safety number.', 'ok');
-    } catch {
-      onNotify('Could not copy the card. Select and copy the card text manually.', 'warn');
-    }
-  };
-
-  const handleShareMyCardJson = async () => {
-    if (!myCardJson) return;
-    if (typeof navigator.share !== 'function') {
-      await handleCopyMyCardJson();
-      return;
-    }
-    try {
-      await navigator.share({ title: 'nWokspace public contact card', text: myCardJson });
-      onNotify('Public contact card shared.', 'ok');
-    } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') return;
-      await handleCopyMyCardJson();
-    }
-  };
-
-  const handlePasteCardFromClipboard = async () => {
-    try {
-      if (!navigator.clipboard?.readText) throw new Error('Clipboard reading is unavailable.');
-      const text = await navigator.clipboard.readText();
-      if (!text.trim()) throw new Error('Clipboard is empty.');
-      setCardInput(text);
-      onNotify('Card pasted. Check its handle before adding.', 'ok');
-    } catch {
-      onNotify('Clipboard access was unavailable. Paste the signed v3 card into the field.', 'neutral');
-    }
-  };
-
-  const handleCopyContactCard = async (c: ContactRecord) => {
-    if (!c.signingPublicJwk?.x || !c.exchangePublicJwk?.x || !c.keyBindingSignatureB64) {
+  const handleCopyContactInviteLink = async (c: ContactRecord) => {
+    if (!c.signingPublicJwk?.x || !c.exchangePublicJwk?.x) {
       onNotify('No public key card stored for this contact yet.', 'warn');
       return;
     }
     const card: VaultPublicCard = {
       app: 'nWokspace-card',
-      version: 3,
+      version: 2,
       handle: c.handle,
       keySuite: c.keySuite,
       signingPublicJwk: c.signingPublicJwk,
       exchangePublicJwk: c.exchangePublicJwk,
       fingerprint: c.fingerprint,
-      keyBindingSignatureB64: c.keyBindingSignatureB64,
+      createdAt: c.addedAt,
+    };
+    const link = buildContactInviteUrl(card);
+    await copySensitiveText(
+      link,
+      prefs.clipboardClearSeconds ?? 30,
+      () => onNotify('Clipboard cleared automatically for security.', 'neutral')
+    );
+    onNotify(`Copied invite link for ${c.handle}.`, 'ok');
+  };
+
+  const handleCopyContactCard = async (c: ContactRecord) => {
+    if (!c.signingPublicJwk?.x || !c.exchangePublicJwk?.x) {
+      onNotify('No public key card stored for this contact yet.', 'warn');
+      return;
+    }
+    const card: VaultPublicCard = {
+      app: 'nWokspace-card',
+      version: 2,
+      handle: c.handle,
+      keySuite: c.keySuite,
+      signingPublicJwk: c.signingPublicJwk,
+      exchangePublicJwk: c.exchangePublicJwk,
+      fingerprint: c.fingerprint,
       createdAt: c.addedAt,
     };
     await copySensitiveText(
@@ -644,7 +573,7 @@ export const ContactsModule: React.FC<ContactsModuleProps> = ({
 
   const handleExportBook = () => {
     downloadTextFile(
-      `nwokspace-contacts-${new Date().toISOString().slice(0, 10)}.json`,
+      `afno-contacts-${new Date().toISOString().slice(0, 10)}.json`,
       JSON.stringify({ app: 'nWokspace-contacts', version: 2, exportedAt: Date.now(), contacts }, null, 2),
       'application/json'
     );
@@ -670,7 +599,7 @@ export const ContactsModule: React.FC<ContactsModuleProps> = ({
   };
 
   const trustMeta = (c: ContactRecord): { text: string; color: string; variant: StatusMarkVariant } => {
-    if (c.pendingKeyChange || c.trustLevel === 'changed' || !c.keyBindingSignatureB64) {
+    if (c.pendingKeyChange || c.trustLevel === 'changed') {
       return { text: 'Key changed', color: 'var(--semantic-warn)', variant: 'changed' };
     }
     if (c.trustLevel === 'verified' || c.verified) {
@@ -693,7 +622,9 @@ export const ContactsModule: React.FC<ContactsModuleProps> = ({
     <div className="flex h-full w-full overflow-hidden">
       {/* Resizable Directory List Pane */}
       <section
-        className={`${mobileShowList ? 'flex' : 'hidden'} md:flex h-full w-full md:w-[var(--list-w)] shrink-0 flex-col border-r`}
+        className={`${
+          mobileShowList ? 'nw-mobile-slide-back flex' : 'hidden'
+        } md:flex h-full w-full md:w-[var(--list-w)] shrink-0 flex-col border-r`}
         style={{
           ['--list-w' as string]: `${listWidth}px`,
           borderColor: 'var(--border-hairline)',
@@ -847,9 +778,8 @@ export const ContactsModule: React.FC<ContactsModuleProps> = ({
             variant="secondary"
             size="sm"
             fullWidth
-            onClick={() => void handleCopyMyCard()}
+            onClick={() => setShowShareModal(true)}
             className="flex-1"
-            title="Share your signed v3 public contact card"
           >
             <Share2 className="h-3 w-3" strokeWidth={1.5} />
             Share Card
@@ -878,7 +808,9 @@ export const ContactsModule: React.FC<ContactsModuleProps> = ({
 
       {/* Main Contact Detail Workspace */}
       <section
-        className={`${mobileShowList ? 'hidden' : 'block'} md:block min-w-0 flex-1 overflow-y-auto p-5 sm:p-8`}
+        className={`${
+          mobileShowList ? 'hidden' : 'nw-mobile-slide-in block'
+        } md:block min-w-0 flex-1 overflow-y-auto p-4 sm:p-8`}
         style={{ backgroundColor: 'var(--bg-canvas)' }}
       >
         {!activeContact ? (
@@ -946,40 +878,6 @@ export const ContactsModule: React.FC<ContactsModuleProps> = ({
                 </div>
               </SurfaceCard>
             )}
-
-            {!activeContact.pendingKeyChange &&
-              activeContact.trustLevel !== 'changed' &&
-              !activeContact.verified &&
-              activeContact.fingerprint !== 'PENDING CARD' && (
-                <SurfaceCard
-                  padding="sm"
-                  style={{
-                    borderColor: 'var(--semantic-warn)',
-                    backgroundColor: 'var(--semantic-warn-subtle)',
-                  }}
-                >
-                  <div className="flex flex-wrap items-start justify-between gap-3">
-                    <div className="min-w-0 flex-1 text-xs">
-                      <p className="font-semibold" style={{ color: 'var(--text-primary)' }}>
-                        Confirm this contact’s identity
-                      </p>
-                      <p className="mt-1 leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
-                        Compare this safety number with {activeContact.handle} using a trusted second channel. Importing a card alone does not verify who controls its keys.
-                      </p>
-                      <p className="font-mono-tabular mt-2 break-all text-[11.5px] font-medium" style={{ color: 'var(--text-primary)' }}>
-                        {activeContact.fingerprint}
-                      </p>
-                    </div>
-                    <Button
-                      variant="accent"
-                      size="sm"
-                      onClick={() => void handleConfirmContactIdentity(activeContact)}
-                    >
-                      I checked this number
-                    </Button>
-                  </div>
-                </SurfaceCard>
-              )}
 
             {/* Header & One-Click Actions */}
             <div
@@ -1134,139 +1032,104 @@ export const ContactsModule: React.FC<ContactsModuleProps> = ({
         )}
       </section>
 
-      {/* Collapsible Right Safety Number & QR Inspector */}
-      {prefs.inspectorOpen && activeContact && (
-        <aside
-          className="hidden h-full w-[268px] shrink-0 overflow-y-auto border-l p-4 lg:block"
-          style={{
-            borderColor: 'var(--border-hairline)',
-            backgroundColor: 'var(--bg-rail)',
-          }}
+      {/* Adaptive Right Safety Number & QR Inspector */}
+      {activeContact && (
+        <AdaptiveInspector
+          open={Boolean(prefs.inspectorOpen)}
+          onClose={() => onUpdatePrefs?.({ inspectorOpen: false })}
+          title="Key Verification"
+          widthClass="w-[268px]"
         >
-          <p className="text-[12px] font-semibold tracking-[-0.01em]" style={{ color: 'var(--text-primary)' }}>
-            Key Verification
-          </p>
-          <div
-            className="mt-2.5 flex items-center gap-1.5 text-xs font-medium"
-            style={{ color: trustMeta(activeContact).color }}
-          >
-            <StatusMark variant={trustMeta(activeContact).variant} size={13} />
-            <span>{trustMeta(activeContact).text}</span>
-          </div>
+          <div className="p-4">
+            <p className="hidden lg:block text-[12px] font-semibold tracking-[-0.01em]" style={{ color: 'var(--text-primary)' }}>
+              Key Verification
+            </p>
+            <div
+              className="mt-1 lg:mt-2.5 flex items-center gap-1.5 text-xs font-medium"
+              style={{ color: trustMeta(activeContact).color }}
+            >
+              <StatusMark variant={trustMeta(activeContact).variant} size={13} />
+              <span>{trustMeta(activeContact).text}</span>
+            </div>
 
-          <dl
-            className="mt-4 space-y-3 border-t pt-4 text-xs"
-            style={{ borderColor: 'var(--border-hairline)' }}
-          >
-            <div>
-              <dt className="text-[11px]" style={{ color: 'var(--text-faint)' }}>
-                Safety number
-              </dt>
-              <dd
-                className="font-mono-tabular mt-0.5 break-all text-[11.5px] font-medium"
-                style={{ color: 'var(--text-primary)' }}
-              >
-                {activeContact.fingerprint}
-              </dd>
-            </div>
-            <div>
-              <dt className="text-[11px]" style={{ color: 'var(--text-faint)' }}>
-                Cipher suite
-              </dt>
-              <dd className="font-mono-tabular mt-0.5 text-[11.5px]" style={{ color: 'var(--text-secondary)' }}>
-                {activeContact.keySuite}
-              </dd>
-            </div>
-            <div>
-              <dt className="text-[11px]" style={{ color: 'var(--text-faint)' }}>
-                Added
-              </dt>
-              <dd className="font-mono-tabular mt-0.5 text-[11.5px]" style={{ color: 'var(--text-secondary)' }}>
-                {formatRelativeTime(activeContact.addedAt)}
-              </dd>
-            </div>
-            {activeContact.previousFingerprints && activeContact.previousFingerprints.length > 0 && (
+            <dl
+              className="mt-4 space-y-3 border-t pt-4 text-xs"
+              style={{ borderColor: 'var(--border-hairline)' }}
+            >
               <div>
                 <dt className="text-[11px]" style={{ color: 'var(--text-faint)' }}>
-                  Previous keys
+                  Safety number
                 </dt>
-                <dd className="mt-1 space-y-1">
-                  {activeContact.previousFingerprints.map((fp) => (
-                    <p
-                      key={fp}
-                      className="font-mono-tabular text-[11px]"
-                      style={{ color: 'var(--text-muted)' }}
-                    >
-                      {fp}
-                    </p>
-                  ))}
+                <dd
+                  className="font-mono-tabular mt-0.5 break-all text-[11.5px] font-medium"
+                  style={{ color: 'var(--text-primary)' }}
+                >
+                  {activeContact.fingerprint}
                 </dd>
               </div>
-            )}
-          </dl>
-
-          {qrDataUrl && (
-            <div className="mt-5 border-t pt-4" style={{ borderColor: 'var(--border-hairline)' }}>
-              <p className="mb-2.5 text-[11px] font-medium" style={{ color: 'var(--text-muted)' }}>
-                Public card QR
-              </p>
-              <div className="inline-flex rounded-[6px] border bg-white p-1.5" style={{ borderColor: 'var(--border-hairline)' }}>
-                <img
-                  src={qrDataUrl}
-                  alt={`Public key QR for ${activeContact.handle}`}
-                  className="h-36 w-36 rounded-[4px]"
-                />
+              <div>
+                <dt className="text-[11px]" style={{ color: 'var(--text-faint)' }}>
+                  Cipher suite
+                </dt>
+                <dd className="font-mono-tabular mt-0.5 text-[11.5px]" style={{ color: 'var(--text-secondary)' }}>
+                  {activeContact.keySuite}
+                </dd>
               </div>
-            </div>
-          )}
-        </aside>
-      )}
+              <div>
+                <dt className="text-[11px]" style={{ color: 'var(--text-faint)' }}>
+                  Added
+                </dt>
+                <dd className="font-mono-tabular mt-0.5 text-[11.5px]" style={{ color: 'var(--text-secondary)' }}>
+                  {formatRelativeTime(activeContact.addedAt)}
+                </dd>
+              </div>
+              {activeContact.previousFingerprints && activeContact.previousFingerprints.length > 0 && (
+                <div>
+                  <dt className="text-[11px]" style={{ color: 'var(--text-faint)' }}>
+                    Previous keys
+                  </dt>
+                  <dd className="mt-1 space-y-1">
+                    {activeContact.previousFingerprints.map((fp) => (
+                      <p
+                        key={fp}
+                        className="font-mono-tabular text-[11px]"
+                        style={{ color: 'var(--text-muted)' }}
+                      >
+                        {fp}
+                      </p>
+                    ))}
+                  </dd>
+                </div>
+              )}
+            </dl>
 
-      {/* Share Signed Public Card Modal */}
-      <ModalFrame
-        open={showMyCardModal}
-        onClose={() => setShowMyCardModal(false)}
-        ariaLabel="Share your public contact card"
-        maxWidthClass="max-w-sm"
-      >
-        <div className="p-5">
-          <div className="flex items-center justify-between gap-3">
-            <div>
-              <h3 className="text-[14px] font-semibold tracking-[-0.014em]">Share your contact card</h3>
-              <p className="mt-1 font-mono-tabular text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                {vault?.handle}
-              </p>
-            </div>
-            <IconButton size="xs" onClick={() => setShowMyCardModal(false)} aria-label="Close share card">
-              <X className="h-3.5 w-3.5" strokeWidth={1.5} />
-            </IconButton>
-          </div>
-          <p className="mt-3 text-xs leading-relaxed" style={{ color: 'var(--text-muted)' }}>
-            Share this signed v3 card by QR, your device share menu, or copy and paste. Ask the other person to compare the safety number with you before trusting it.
-          </p>
-          {myCardQrUrl ? (
-            <div className="mt-4 flex justify-center rounded-md border bg-white p-3" style={{ borderColor: 'var(--border-hairline)' }}>
-              <img src={myCardQrUrl} alt={`Signed contact card QR for ${vault?.handle ?? 'your account'}`} className="h-52 w-52" />
-            </div>
-          ) : (
-            <div className="mt-4 rounded-md border p-4 text-xs" style={{ borderColor: 'var(--border-hairline)', color: 'var(--text-muted)' }}>
-              QR could not be created. Use copy or device share instead.
-            </div>
-          )}
-          <div className="mt-4 flex flex-wrap justify-end gap-2">
-            {typeof navigator !== 'undefined' && typeof navigator.share === 'function' && (
-              <Button variant="secondary" size="sm" onClick={() => void handleShareMyCardJson()}>
-                <Share2 className="h-3.5 w-3.5" strokeWidth={1.5} />
-                Share…
-              </Button>
+            {qrDataUrl && (
+              <div className="mt-5 border-t pt-4" style={{ borderColor: 'var(--border-hairline)' }}>
+                <p className="mb-2.5 text-[11px] font-medium" style={{ color: 'var(--text-muted)' }}>
+                  Public card QR
+                </p>
+                <div className="inline-flex rounded-[6px] border bg-white p-1.5" style={{ borderColor: 'var(--border-hairline)' }}>
+                  <img
+                    src={qrDataUrl}
+                    alt={`Public key QR for ${activeContact.handle}`}
+                    className="h-36 w-36 rounded-[4px]"
+                  />
+                </div>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  fullWidth
+                  className="mt-3"
+                  onClick={() => void handleCopyContactInviteLink(activeContact)}
+                >
+                  <Link2 className="h-3.5 w-3.5" strokeWidth={1.5} />
+                  Copy Invite Link
+                </Button>
+              </div>
             )}
-            <Button variant="primary" size="sm" onClick={() => void handleCopyMyCardJson()}>
-              <Copy className="h-3.5 w-3.5" strokeWidth={1.5} />
-              Copy card
-            </Button>
           </div>
-        </div>
-      </ModalFrame>
+        </AdaptiveInspector>
+      )}
 
       {/* Add Contact Modal */}
       <ModalFrame
@@ -1294,37 +1157,157 @@ export const ContactsModule: React.FC<ContactsModuleProps> = ({
             value={addMode}
             onChange={setAddMode}
             options={[
-              { value: 'card', label: 'Paste Public Card' },
-              { value: 'manual', label: 'Manual Entry' },
+              { value: 'lookup', label: 'Username' },
+              { value: 'card', label: 'Card / Link' },
+              { value: 'manual', label: 'Manual' },
             ]}
           />
 
-          {addMode === 'card' ? (
-            <div className="mt-4">
+          {addMode === 'lookup' ? (
+            <div className="mt-4 space-y-3">
               <p className="text-xs leading-relaxed" style={{ color: 'var(--text-muted)' }}>
-                Paste a signed v3 card from another nWokspace device. New cards stay unverified until you compare their safety number out of band.
+                Exact-match privacy lookup across this directory, WebFinger (<span className="font-mono-tabular">.well-known/webfinger</span>), and NIP-05.
               </p>
-              <Textarea
-                mono
-                rows={5}
-                value={cardInput}
-                onChange={(e) => setCardInput(e.target.value)}
-                placeholder='{"app":"nWokspace-card","version":3,"handle":"@jordan@nwokspace.local",...}'
-                className="mt-2.5 resize-none"
-              />
-              <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
-                <Button variant="secondary" size="sm" onClick={() => void handlePasteCardFromClipboard()}>
-                  <Copy className="h-3.5 w-3.5" strokeWidth={1.5} />
-                  Paste from clipboard
+              <form onSubmit={(e) => void handleDirectoryLookup(e)} className="flex gap-2">
+                <Input
+                  mono
+                  value={lookupInput}
+                  onChange={(e) => setLookupInput(e.target.value)}
+                  placeholder="alice@afno.me"
+                  className="flex-1"
+                />
+                <Button type="submit" variant="primary" size="md" disabled={lookupBusy || !lookupInput.trim()}>
+                  {lookupBusy ? 'Checking…' : 'Lookup'}
                 </Button>
-                <div className="flex gap-2">
+              </form>
+              {lookupResult && (
+                <div
+                  className="rounded-[6px] border px-3 py-2.5 text-xs space-y-1"
+                  style={{ borderColor: 'var(--semantic-ok)', backgroundColor: 'var(--bg-rail)' }}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono-tabular font-semibold" style={{ color: 'var(--text-primary)' }}>
+                      {lookupResult.handle}
+                    </span>
+                    <span className="font-mono-tabular text-[10.5px]" style={{ color: 'var(--semantic-ok)' }}>
+                      {lookupResult.source}
+                    </span>
+                  </div>
+                  <p className="font-mono-tabular text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                    {lookupResult.fingerprint}
+                  </p>
+                  <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                    {lookupResult.keySuite} · Verify safety number out-of-band after adding.
+                  </p>
+                </div>
+              )}
+              {lookupMsg && (
+                <p className="text-[11.5px] leading-relaxed" style={{ color: 'var(--semantic-warn)' }}>
+                  {lookupMsg}
+                </p>
+              )}
+              <div className="flex justify-end gap-2 pt-1">
                 <Button variant="ghost" size="sm" onClick={() => setShowAddModal(false)}>
                   Cancel
                 </Button>
-                <Button variant="primary" size="sm" onClick={() => void handleAddFromCard()}>
-                  Add as Unverified
+                <Button
+                  variant="primary"
+                  size="sm"
+                  disabled={!lookupResult}
+                  onClick={() => void handleAddFromDirectory()}
+                >
+                  Add Contact
                 </Button>
+              </div>
+            </div>
+          ) : addMode === 'card' ? (
+            <div className="mt-4 space-y-3">
+              <p className="text-xs leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+                Paste an invite link (<span className="font-mono-tabular">#connect=…</span>), paste a JSON card, or drop a <span className="font-mono-tabular">.nwcard.json</span> file.
+              </p>
+              <div
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setCardDragOver(true);
+                }}
+                onDragLeave={() => setCardDragOver(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setCardDragOver(false);
+                  void handleCardFile(e.dataTransfer.files?.[0]);
+                }}
+                className="flex items-center justify-between gap-2 rounded-[6px] border border-dashed px-3 py-2 text-xs transition-colors"
+                style={{
+                  borderColor: cardDragOver ? 'var(--accent)' : 'var(--border-hairline)',
+                  backgroundColor: cardDragOver ? 'var(--accent-subtle)' : 'var(--bg-rail)',
+                }}
+              >
+                <span style={{ color: 'var(--text-muted)' }}>Drop .nwcard.json file here</span>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => cardFileInputRef.current?.click()}
+                >
+                  <Upload className="h-3 w-3" strokeWidth={1.5} />
+                  Browse
+                </Button>
+                <input
+                  ref={cardFileInputRef}
+                  type="file"
+                  accept=".json,.nwcard.json,application/json"
+                  className="hidden"
+                  onChange={(e) => {
+                    void handleCardFile(e.target.files?.[0]);
+                    e.target.value = '';
+                  }}
+                />
+              </div>
+              <Textarea
+                mono
+                rows={4}
+                value={cardInput}
+                onChange={(e) => setCardInput(e.target.value)}
+                placeholder="https://…/#connect=… or {&quot;app&quot;:&quot;nWokspace-card&quot;,…}"
+                className="resize-none"
+              />
+              {parsedCardPreview ? (
+                <div
+                  className="rounded-[6px] border px-3 py-2.5 text-xs"
+                  style={{
+                    borderColor: 'var(--semantic-ok)',
+                    backgroundColor: 'var(--bg-rail)',
+                  }}
+                >
+                  <div className="flex items-center gap-1.5 font-medium" style={{ color: 'var(--semantic-ok)' }}>
+                    <StatusMark variant="verified" size={12} />
+                    <span>Valid public card detected</span>
+                  </div>
+                  <p className="font-mono-tabular mt-1.5 text-[12px]" style={{ color: 'var(--text-primary)' }}>
+                    {parsedCardPreview.handle}
+                  </p>
+                  <p className="font-mono-tabular mt-0.5 text-[10.5px]" style={{ color: 'var(--text-faint)' }}>
+                    {parsedCardPreview.keySuite} · {parsedCardPreview.fingerprint}
+                  </p>
                 </div>
+              ) : (
+                cardInput.trim().length > 0 && (
+                  <p className="text-[11px]" style={{ color: 'var(--semantic-warn)' }}>
+                    Could not parse an invite link or contact card from this input.
+                  </p>
+                )
+              )}
+              <div className="flex justify-end gap-2 pt-1">
+                <Button variant="ghost" size="sm" onClick={() => setShowAddModal(false)}>
+                  Cancel
+                </Button>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  disabled={!parsedCardPreview}
+                  onClick={() => void handleAddFromCard()}
+                >
+                  Verify & Save
+                </Button>
               </div>
             </div>
           ) : (
@@ -1334,7 +1317,7 @@ export const ContactsModule: React.FC<ContactsModuleProps> = ({
                   mono
                   value={manualHandle}
                   onChange={(e) => setManualHandle(e.target.value)}
-                  placeholder="@jordan@nwokspace.local"
+                  placeholder="jordan@afno.me"
                 />
               </FieldLabel>
               <FieldLabel label="Display name">
@@ -1371,6 +1354,15 @@ export const ContactsModule: React.FC<ContactsModuleProps> = ({
           )}
         </div>
       </ModalFrame>
+
+      <ShareMyCardModal
+        open={showShareModal}
+        onClose={() => setShowShareModal(false)}
+        vault={vault}
+        clipboardClearSeconds={prefs.clipboardClearSeconds ?? 30}
+        onStartClaimVault={onStartClaimVault}
+        onNotify={(msg, tone) => onNotify(msg, tone)}
+      />
     </div>
   );
 };

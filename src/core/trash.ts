@@ -11,12 +11,15 @@ import { db } from './db';
 import { deletePersistedDocUpdates } from './dexieYjsPersistence';
 import { deleteEncryptedBlob } from './opfsStorage';
 import type {
+  BoardRecord,
   ContactRecord,
   DocRecord,
   DriveNode,
   InboxMessage,
+  SheetRecord,
   TrashRecord,
 } from './types';
+import { filterByVault, getActiveVaultId, withVaultScope } from './vaultScope';
 
 export const TRASH_RETENTION_DAYS = 30;
 export const TRASH_RETENTION_MS = TRASH_RETENTION_DAYS * 24 * 60 * 60 * 1000;
@@ -39,6 +42,7 @@ export async function moveDocToTrash(doc: DocRecord): Promise<TrashRecord> {
     payloadJson: JSON.stringify(doc),
     deletedAt: now,
     expiresAt: now + TRASH_RETENTION_MS,
+    vaultId: getActiveVaultId(),
   };
   await db.transaction('rw', [db.docs, db.trash], async () => {
     await db.trash.put(entry);
@@ -86,6 +90,7 @@ export async function moveDriveSubtreeToTrash(
     payloadJson: JSON.stringify(collected),
     deletedAt: now,
     expiresAt: now + TRASH_RETENTION_MS,
+    vaultId: getActiveVaultId(),
   };
 
   await db.transaction('rw', [db.driveNodes, db.trash], async () => {
@@ -107,6 +112,7 @@ export async function moveContactToTrash(contact: ContactRecord): Promise<TrashR
     payloadJson: JSON.stringify(contact),
     deletedAt: now,
     expiresAt: now + TRASH_RETENTION_MS,
+    vaultId: getActiveVaultId(),
   };
   await db.transaction('rw', [db.contacts, db.trash], async () => {
     await db.trash.put(entry);
@@ -127,6 +133,7 @@ export async function moveMessageToTrash(message: InboxMessage): Promise<TrashRe
     payloadJson: JSON.stringify([message]),
     deletedAt: now,
     expiresAt: now + TRASH_RETENTION_MS,
+    vaultId: getActiveVaultId(),
   };
   await db.transaction('rw', [db.messages, db.trash], async () => {
     await db.trash.put(entry);
@@ -152,6 +159,7 @@ export async function moveThreadToTrash(
     payloadJson: serialized,
     deletedAt: now,
     expiresAt: now + TRASH_RETENTION_MS,
+    vaultId: getActiveVaultId(),
   };
   await db.transaction('rw', [db.messages, db.trash], async () => {
     await db.trash.put(entry);
@@ -164,9 +172,10 @@ export async function moveThreadToTrash(
 export async function restoreTrashItem(entry: TrashRecord): Promise<void> {
   const parsed = JSON.parse(entry.payloadJson) as unknown;
 
+  const targetVault = entry.vaultId || getActiveVaultId();
   if (entry.itemType === 'doc') {
     await db.transaction('rw', [db.docs, db.trash], async () => {
-      await db.docs.put(parsed as DocRecord);
+      await db.docs.put(withVaultScope(parsed as DocRecord, targetVault));
       await db.trash.delete(entry.id);
     });
     return;
@@ -179,10 +188,11 @@ export async function restoreTrashItem(entry: TrashRecord): Promise<void> {
       const existingIds = new Set(await db.driveNodes.toCollection().primaryKeys());
       const restoringIds = new Set(nodes.map((n) => n.id));
       const sanitized = nodes.map((n) => {
-        if (n.parentId && !existingIds.has(n.parentId) && !restoringIds.has(n.parentId)) {
-          return { ...n, parentId: null };
+        const scoped = withVaultScope(n, targetVault);
+        if (scoped.parentId && !existingIds.has(scoped.parentId) && !restoringIds.has(scoped.parentId)) {
+          return { ...scoped, parentId: null };
         }
-        return n;
+        return scoped;
       });
       await db.driveNodes.bulkPut(sanitized);
       await db.trash.delete(entry.id);
@@ -192,7 +202,7 @@ export async function restoreTrashItem(entry: TrashRecord): Promise<void> {
 
   if (entry.itemType === 'contact') {
     await db.transaction('rw', [db.contacts, db.trash], async () => {
-      await db.contacts.put(parsed as ContactRecord);
+      await db.contacts.put(withVaultScope(parsed as ContactRecord, targetVault));
       await db.trash.delete(entry.id);
     });
     return;
@@ -201,7 +211,23 @@ export async function restoreTrashItem(entry: TrashRecord): Promise<void> {
   if (entry.itemType === 'message') {
     const msgs = Array.isArray(parsed) ? (parsed as InboxMessage[]) : [parsed as InboxMessage];
     await db.transaction('rw', [db.messages, db.trash], async () => {
-      await db.messages.bulkPut(msgs);
+      await db.messages.bulkPut(msgs.map((m) => withVaultScope(m, targetVault)));
+      await db.trash.delete(entry.id);
+    });
+    return;
+  }
+
+  if (entry.itemType === 'sheet') {
+    await db.transaction('rw', [db.sheets, db.trash], async () => {
+      await db.sheets.put(withVaultScope(parsed as SheetRecord, targetVault));
+      await db.trash.delete(entry.id);
+    });
+    return;
+  }
+
+  if (entry.itemType === 'board') {
+    await db.transaction('rw', [db.boards, db.trash], async () => {
+      await db.boards.put(withVaultScope(parsed as BoardRecord, targetVault));
       await db.trash.delete(entry.id);
     });
   }
@@ -229,7 +255,7 @@ export async function purgeTrashItem(entry: TrashRecord): Promise<void> {
 }
 
 export async function emptyAllTrash(): Promise<number> {
-  const all = await db.trash.toArray();
+  const all = filterByVault(await db.trash.toArray());
   for (const item of all) {
     await purgeTrashItem(item);
   }
@@ -247,5 +273,5 @@ export async function purgeExpiredTrash(): Promise<number> {
 }
 
 export async function getTrashCount(): Promise<number> {
-  return db.trash.count();
+  return filterByVault(await db.trash.toArray()).length;
 }

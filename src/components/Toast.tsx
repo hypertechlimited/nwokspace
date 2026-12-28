@@ -20,7 +20,7 @@ export const ToastStack: React.FC<{
   return (
     <div
       aria-live="polite"
-      className="fixed bottom-4 right-4 z-50 flex max-w-sm flex-col gap-2"
+      className="nw-bottom-nav-offset fixed left-3 right-3 z-50 flex flex-col gap-2 sm:left-auto sm:right-4 sm:w-full sm:max-w-sm"
     >
       {toasts.map((toast) => (
         <div

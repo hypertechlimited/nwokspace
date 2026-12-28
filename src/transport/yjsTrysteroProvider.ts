@@ -26,12 +26,6 @@ import {
 import * as encoding from 'lib0/encoding';
 import * as decoding from 'lib0/decoding';
 import { closeP2PRoom, openP2PRoom, type TrysteroRuntimeConfig } from './trysteroService';
-import {
-  decryptDocSyncFrame,
-  encryptDocSyncFrame,
-  importDocEpochKey,
-  type EncryptedDocSyncFrame,
-} from '../core/crypto';
 
 const MAX_LIVE_DOCS = 5;
 const SYNC_ORIGIN = Symbol('nw-trystero-remote-sync');
@@ -46,7 +40,6 @@ export interface AwarenessPeerState {
 export class YjsTrysteroSession {
   public readonly docId: string;
   public readonly roomId: string;
-  public readonly epoch: number;
   public readonly doc: Y.Doc;
   public readonly persistence: DexieYjsPersistence;
   public readonly awareness: Awareness;
@@ -60,22 +53,15 @@ export class YjsTrysteroSession {
   private localSynced = false;
   private peerCount = 0;
   private heartbeatTimer: number | null = null;
-  private readonly epochKeyPromise: Promise<CryptoKey>;
-  private readonly epochKeyB64: string;
 
   constructor(
     docId: string,
     roomId: string,
-    epoch: number,
-    epochKeyB64: string,
     transportConfig: TrysteroRuntimeConfig,
     localUser: { handle: string; color: string }
   ) {
     this.docId = docId;
     this.roomId = roomId;
-    this.epoch = epoch;
-    this.epochKeyB64 = epochKeyB64;
-    this.epochKeyPromise = importDocEpochKey(epochKeyB64);
     this.lastAccessedAt = Date.now();
     this.doc = new Y.Doc({ gc: true });
     this.persistence = new DexieYjsPersistence(docId, this.doc);
@@ -98,28 +84,8 @@ export class YjsTrysteroSession {
   private connectTransport(config: TrysteroRuntimeConfig): void {
     try {
       const room = openP2PRoom(this.roomId, config);
-      const syncAction = room.makeAction<EncryptedDocSyncFrame>('yjs-sync-v1');
-      const awarenessAction = room.makeAction<EncryptedDocSyncFrame>('yjs-awr-v1');
-
-      const sendEncrypted = async (
-        action: typeof syncAction,
-        data: Uint8Array,
-        kind: EncryptedDocSyncFrame['kind'],
-        target?: string
-      ) => {
-        const stableData = new Uint8Array(new ArrayBuffer(data.byteLength));
-        stableData.set(data);
-        const key = await this.epochKeyPromise;
-        const frame = await encryptDocSyncFrame(
-          stableData,
-          key,
-          this.docId,
-          this.roomId,
-          this.epoch,
-          kind
-        );
-        await action.send(frame, target ? { target } : undefined);
-      };
+      const syncAction = room.makeAction<Uint8Array>('yjs-sync');
+      const awarenessAction = room.makeAction<Uint8Array>('yjs-awr');
 
       const onDocUpdate = (update: Uint8Array, origin: unknown) => {
         this.updateCount += 1;
@@ -127,7 +93,7 @@ export class YjsTrysteroSession {
         try {
           const encoder = encoding.createEncoder();
           writeUpdate(encoder, update);
-          void sendEncrypted(syncAction, encoding.toUint8Array(encoder), 'sync');
+          void syncAction.send(encoding.toUint8Array(encoder));
         } catch {
           // Ignore send failures when peers are offline
         }
@@ -135,22 +101,14 @@ export class YjsTrysteroSession {
 
       this.doc.on('update', onDocUpdate);
 
-      const unsubSyncMsg = syncAction.onMessage(async (raw, { peerId }) => {
+      const unsubSyncMsg = syncAction.onMessage((raw, { peerId }) => {
         try {
-          const key = await this.epochKeyPromise;
-          const data = await decryptDocSyncFrame(
-            raw,
-            key,
-            this.docId,
-            this.roomId,
-            this.epoch,
-            'sync'
-          );
+          const data = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
           const decoder = decoding.createDecoder(data);
           const encoder = encoding.createEncoder();
           readSyncMessage(decoder, encoder, this.doc, SYNC_ORIGIN);
           if (encoding.length(encoder) > 0) {
-            await sendEncrypted(syncAction, encoding.toUint8Array(encoder), 'sync', peerId);
+            void syncAction.send(encoding.toUint8Array(encoder), { target: peerId });
           }
         } catch {
           // Drop malformed sync frames safely
@@ -167,7 +125,7 @@ export class YjsTrysteroSession {
         if (changed.length === 0) return;
         try {
           const packet = encodeAwarenessUpdate(this.awareness, changed);
-          void sendEncrypted(awarenessAction, packet, 'awareness');
+          void awarenessAction.send(packet);
         } catch {
           // Safe fallback when offline
         }
@@ -175,17 +133,9 @@ export class YjsTrysteroSession {
 
       this.awareness.on('update', onAwarenessUpdate);
 
-      const unsubAwrMsg = awarenessAction.onMessage(async (raw) => {
+      const unsubAwrMsg = awarenessAction.onMessage((raw) => {
         try {
-          const key = await this.epochKeyPromise;
-          const data = await decryptDocSyncFrame(
-            raw,
-            key,
-            this.docId,
-            this.roomId,
-            this.epoch,
-            'awareness'
-          );
+          const data = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
           applyAwarenessUpdate(this.awareness, data, SYNC_ORIGIN);
         } catch {
           // Ignore malformed awareness updates
@@ -201,10 +151,10 @@ export class YjsTrysteroSession {
           const encoder = encoding.createEncoder();
           encoding.writeVarUint(encoder, messageYjsSyncStep1);
           writeSyncStep1(encoder, this.doc);
-          void sendEncrypted(syncAction, encoding.toUint8Array(encoder), 'sync', peerId);
+          void syncAction.send(encoding.toUint8Array(encoder), { target: peerId });
 
           const awr = encodeAwarenessUpdate(this.awareness, [this.doc.clientID]);
-          void sendEncrypted(awarenessAction, awr, 'awareness', peerId);
+          void awarenessAction.send(awr, { target: peerId });
         } catch {
           // Peer may disconnect mid-handshake
         }
@@ -291,10 +241,6 @@ export class YjsTrysteroSession {
     this.awareness.setLocalStateField('user', { handle, color, lastActive: Date.now() });
   }
 
-  public usesEpochKey(epoch: number, epochKeyB64: string): boolean {
-    return this.epoch === epoch && this.epochKeyB64 === epochKeyB64;
-  }
-
   /** Atomically compacts persisted Dexie CRDT deltas into a single Yjs snapshot. */
   public async compactSnapshot(): Promise<{ beforeBytes: number; afterBytes: number }> {
     const result = await this.persistence.compact();
@@ -329,20 +275,14 @@ const docCache = new Map<string, YjsTrysteroSession>();
 export function acquireDocSession(
   docId: string,
   roomId: string,
-  epoch: number,
-  epochKeyB64: string,
   transportConfig: TrysteroRuntimeConfig,
   localUser: { handle: string; color: string }
 ): YjsTrysteroSession {
   const existing = docCache.get(docId);
   if (existing) {
-    if (existing.roomId === roomId && existing.usesEpochKey(epoch, epochKeyB64)) {
-      existing.lastAccessedAt = Date.now();
-      existing.updateLocalUser(localUser.handle, localUser.color);
-      return existing;
-    }
-    existing.destroy();
-    docCache.delete(docId);
+    existing.lastAccessedAt = Date.now();
+    existing.updateLocalUser(localUser.handle, localUser.color);
+    return existing;
   }
 
   // Evict least-recently-used document when RAM budget reached
@@ -362,14 +302,7 @@ export function acquireDocSession(
     }
   }
 
-  const created = new YjsTrysteroSession(
-    docId,
-    roomId,
-    epoch,
-    epochKeyB64,
-    transportConfig,
-    localUser
-  );
+  const created = new YjsTrysteroSession(docId, roomId, transportConfig, localUser);
   docCache.set(docId, created);
   return created;
 }

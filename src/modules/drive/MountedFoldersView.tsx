@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
+  ArrowLeftRight,
   ChevronRight,
   Download,
   Eye,
@@ -17,8 +19,17 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { randomId, sha256Hex } from '../../core/crypto';
-import { db, formatBytes } from '../../core/db';
+import { randomId } from '../../core/crypto';
+import { db, formatBytes, formatRelativeTime } from '../../core/db';
+import { filterByVault, getActiveVaultId } from '../../core/vaultScope';
+import {
+  executeBatchSync,
+  scanFolderSyncDiff,
+  type ConflictResolution,
+  type SyncBatchProgress,
+  type SyncDiffItem,
+  type SyncScanSummary,
+} from '../../core/driveSync';
 import {
   createLocalSubfolder,
   deleteLocalEntry,
@@ -26,17 +37,14 @@ import {
   isFileSystemAccessSupported,
   pickLocalDirectory,
   queryDirectoryPermission,
-  readDecryptedDriveFile,
   readDirectoryEntries,
-  replaceEncryptedDriveFile,
   saveBlobToEncryptedDrive,
   writeLocalBinaryFile,
   writeLocalTextFile,
   type LocalFsEntry,
 } from '../../core/nativeApis';
 import { recordDiagnostic, safeDbQuery, useMountedRef } from '../../core/safeAsync';
-import type { DriveNode, LinkedFolderRecord, LinkedFolderSyncEntry } from '../../core/types';
-import { sha256OffThread } from '../../core/workerClient';
+import type { LinkedFolderRecord } from '../../core/types';
 import {
   Button,
   EmptyState,
@@ -55,37 +63,6 @@ interface MountedFoldersViewProps {
 interface DirCrumb {
   name: string;
   handle: FileSystemDirectoryHandle;
-}
-
-interface SyncLocalFile {
-  path: string;
-  parentHandle: FileSystemDirectoryHandle;
-  entry: LocalFsEntry;
-}
-
-interface SyncConflict {
-  path: string;
-  parentHandle: FileSystemDirectoryHandle;
-  entry: LocalFsEntry;
-  file: File;
-  node: DriveNode;
-  localHash: string;
-}
-
-const MAX_SYNC_FILE_BYTES = 64 * 1024 * 1024;
-
-async function getSyncNodeId(
-  folderId: string,
-  path: string,
-  kind: 'file' | 'folder'
-): Promise<string> {
-  const digest = await sha256Hex(JSON.stringify({
-    domain: 'nwokspace-folder-sync-node-v1',
-    folderId,
-    path,
-    kind,
-  }));
-  return `sync-${kind}-${digest}`;
 }
 
 function isEditableTextMime(name: string, mime: string): boolean {
@@ -128,17 +105,17 @@ export const MountedFoldersView: React.FC<MountedFoldersViewProps> = ({
     blobUrl?: string;
     saving?: boolean;
   } | null>(null);
-  const [syncing, setSyncing] = useState(false);
-  const [syncProgress, setSyncProgress] = useState({ done: 0, total: 0 });
-  const [syncConflict, setSyncConflict] = useState<SyncConflict | null>(null);
-  const [lastSyncAt, setLastSyncAt] = useState<number | null>(null);
-  const [missingLocalPaths, setMissingLocalPaths] = useState(0);
-  const syncLockRef = useRef(false);
-  const syncConflictRef = useRef<SyncConflict | null>(null);
-  const syncManifestRef = useRef<{
-    folderId: string;
-    manifest: Record<string, LinkedFolderSyncEntry>;
-  } | null>(null);
+
+  // Batch Sync & Conflict Resolution
+  const [autoSyncSec, setAutoSyncSec] = useState<number>(0);
+  const [syncModalOpen, setSyncModalOpen] = useState(false);
+  const [scanningSync, setScanningSync] = useState(false);
+  const [syncSummary, setSyncSummary] = useState<SyncScanSummary | null>(null);
+  const [syncItems, setSyncItems] = useState<SyncDiffItem[]>([]);
+  const [syncProgress, setSyncProgress] = useState<SyncBatchProgress | null>(null);
+  const [syncRunning, setSyncRunning] = useState(false);
+  const [lastSyncLabel, setLastSyncLabel] = useState<string>('');
+  const syncAbortRef = useRef<AbortController | null>(null);
 
   const activeFolder = folders.find((f) => f.id === activeFolderId) ?? null;
   const currentDir = stack.length > 0 ? stack[stack.length - 1] : null;
@@ -150,9 +127,10 @@ export const MountedFoldersView: React.FC<MountedFoldersViewProps> = ({
       'fs.loadLinked'
     );
     if (!mountedRef.current) return;
-    setFolders(rows);
-    if (!activeFolderId && rows.length > 0) {
-      setActiveFolderId(rows[0].id);
+    const scoped = filterByVault(rows);
+    setFolders(scoped);
+    if (!activeFolderId && scoped.length > 0) {
+      setActiveFolderId(scoped[0].id);
     }
   }, [activeFolderId, mountedRef]);
 
@@ -194,332 +172,6 @@ export const MountedFoldersView: React.FC<MountedFoldersViewProps> = ({
     [mountedRef]
   );
 
-  const runFolderSync = useCallback(async (manual = false) => {
-    if (!activeFolder || syncLockRef.current || syncConflictRef.current) return;
-    syncLockRef.current = true;
-    setSyncing(true);
-    setFsError(null);
-    let imported = 0;
-    let downloaded = 0;
-    let failed = 0;
-    const oversizedPaths: string[] = [];
-    let manifest: Record<string, LinkedFolderSyncEntry> = {
-      ...(syncManifestRef.current?.folderId === activeFolder.id
-        ? syncManifestRef.current.manifest
-        : activeFolder.syncManifest ?? {}),
-    };
-    try {
-      const permission = await queryDirectoryPermission(activeFolder.handle, 'readwrite');
-      if (mountedRef.current) setPermissionState(permission);
-      if (permission !== 'granted') {
-        if (manual) onNotify('Grant read/write access before syncing this folder.', 'warn');
-        return;
-      }
-      if (syncManifestRef.current?.folderId !== activeFolder.id) {
-        const storedFolder = await db.linkedFolders.get(activeFolder.id);
-        manifest = { ...(storedFolder?.syncManifest ?? activeFolder.syncManifest ?? {}) };
-      }
-
-      const files: SyncLocalFile[] = [];
-      const walk = async (dir: FileSystemDirectoryHandle, prefix = ''): Promise<void> => {
-        const children = await readDirectoryEntries(dir);
-        for (const child of children) {
-          const path = prefix ? `${prefix}/${child.name}` : child.name;
-          if (child.kind === 'directory') {
-            await walk(child.handle as FileSystemDirectoryHandle, path);
-          } else {
-            files.push({ path, parentHandle: dir, entry: child });
-          }
-        }
-      };
-      await walk(activeFolder.handle);
-      setSyncProgress({ done: 0, total: files.length });
-
-      let allNodes = await db.driveNodes.toArray();
-      const currentPaths = new Set(files.map((item) => item.path));
-      const missingPaths = Object.entries(manifest).filter(([path, checkpoint]) => {
-        if (currentPaths.has(path)) return false;
-        return allNodes.some((node) => node.id === checkpoint.nodeId && node.type === 'file');
-      });
-      setMissingLocalPaths(missingPaths.length);
-      const ensureDriveParent = async (path: string): Promise<string | null> => {
-        const segments = path.split('/').slice(0, -1).filter(Boolean);
-        let parentId: string | null = null;
-        const folderPathParts: string[] = [];
-        for (const segment of segments) {
-          folderPathParts.push(segment);
-          let folder = allNodes.find(
-            (node) => node.type === 'folder' && node.parentId === parentId && node.name === segment
-          );
-          if (!folder) {
-            const now = Date.now();
-            folder = {
-              id: await getSyncNodeId(activeFolder.id, folderPathParts.join('/'), 'folder'),
-              parentId,
-              type: 'folder',
-              name: segment,
-              mimeType: 'inode/directory',
-              size: 0,
-              sha256: '',
-              createdAt: now,
-              updatedAt: now,
-            };
-            await db.driveNodes.put(folder);
-            allNodes = [...allNodes, folder];
-          }
-          parentId = folder.id;
-        }
-        return parentId;
-      };
-
-      for (let index = 0; index < files.length; index += 1) {
-        const item = files[index];
-        try {
-          const file = await (item.entry.handle as FileSystemFileHandle).getFile();
-          if (file.size > MAX_SYNC_FILE_BYTES) {
-            failed += 1;
-            oversizedPaths.push(item.path);
-            setSyncProgress({ done: index + 1, total: files.length });
-            continue;
-          }
-          const checkpoint = manifest[item.path];
-          const node = checkpoint ? await db.driveNodes.get(checkpoint.nodeId) : undefined;
-          // Size and modification time can be preserved across edits, so each
-          // eligible file gets a content hash on every scan.
-          const localHash = await sha256OffThread(await file.arrayBuffer());
-
-          if (!checkpoint || !node || node.type !== 'file') {
-            const parentId = await ensureDriveParent(item.path);
-            const deterministicNodeId = await getSyncNodeId(activeFolder.id, item.path, 'file');
-            const created = await saveBlobToEncryptedDrive(
-              file.name,
-              file.type || item.entry.mimeType || 'application/octet-stream',
-              file,
-              parentId,
-              deterministicNodeId
-            );
-            manifest[item.path] = {
-              nodeId: created.id,
-              localHash: created.sha256,
-              driveHash: created.sha256,
-              localSize: file.size,
-              localModifiedAt: file.lastModified,
-              lastSyncedAt: Date.now(),
-            };
-            imported += 1;
-          } else {
-            const localChanged = localHash !== checkpoint.localHash;
-            const driveChanged = node.sha256 !== checkpoint.driveHash;
-            if (localChanged && driveChanged && localHash !== node.sha256) {
-              const conflict: SyncConflict = {
-                path: item.path,
-                parentHandle: item.parentHandle,
-                entry: item.entry,
-                file,
-                node,
-                localHash,
-              };
-              manifest = { ...manifest };
-              await db.linkedFolders.update(activeFolder.id, { syncManifest: manifest });
-              syncManifestRef.current = { folderId: activeFolder.id, manifest };
-              syncConflictRef.current = conflict;
-              setSyncConflict(conflict);
-              setSyncProgress({ done: index, total: files.length });
-              return;
-            }
-
-            if (localChanged && localHash !== node.sha256) {
-              const updated = await replaceEncryptedDriveFile(node, file);
-              manifest[item.path] = {
-                nodeId: updated.id,
-                localHash: localHash ?? updated.sha256,
-                driveHash: updated.sha256,
-                localSize: file.size,
-                localModifiedAt: file.lastModified,
-                lastSyncedAt: Date.now(),
-              };
-              imported += 1;
-            } else if (driveChanged && !localChanged) {
-              if (node.size > MAX_SYNC_FILE_BYTES) {
-                oversizedPaths.push(item.path);
-                throw new Error(`Skipped ${item.path}: Drive files over 64 MiB are not supported by folder sync.`);
-              }
-              const plaintext = await readDecryptedDriveFile(node);
-              await writeLocalBinaryFile(
-                item.parentHandle,
-                item.entry.name,
-                new Blob([plaintext], { type: node.mimeType })
-              );
-              const refreshed = await (item.entry.handle as FileSystemFileHandle).getFile();
-              const refreshedHash = await sha256OffThread(await refreshed.arrayBuffer());
-              manifest[item.path] = {
-                nodeId: node.id,
-                localHash: refreshedHash,
-                driveHash: node.sha256,
-                localSize: refreshed.size,
-                localModifiedAt: refreshed.lastModified,
-                lastSyncedAt: Date.now(),
-              };
-              downloaded += 1;
-            } else {
-              manifest[item.path] = {
-                ...checkpoint,
-                localHash,
-                driveHash: node.sha256,
-                localSize: file.size,
-                localModifiedAt: file.lastModified,
-                lastSyncedAt: Date.now(),
-              };
-            }
-          }
-        } catch (err) {
-          failed += 1;
-          if (err instanceof Error && err.message.startsWith('Unlock')) {
-            setFsError(err.message);
-          }
-          recordDiagnostic('fs.batchSyncFile', err);
-        }
-
-        setSyncProgress({ done: index + 1, total: files.length });
-        await db.linkedFolders.update(activeFolder.id, { syncManifest: manifest });
-        syncManifestRef.current = { folderId: activeFolder.id, manifest };
-        if ((index + 1) % 4 === 0) {
-          await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
-        }
-      }
-
-      const completedAt = Date.now();
-      await db.linkedFolders.update(activeFolder.id, {
-        syncManifest: manifest,
-        lastAccessedAt: completedAt,
-        permissionHint: 'granted',
-      });
-      syncManifestRef.current = { folderId: activeFolder.id, manifest };
-      setLastSyncAt(completedAt);
-      if (imported > 0) onImportedToDrive();
-      if (manual || oversizedPaths.length > 0) {
-        onNotify(
-          failed
-            ? `Sync finished with ${failed} file${failed === 1 ? '' : 's'} skipped.${oversizedPaths.length ? ` Files over 64 MiB: ${oversizedPaths.slice(0, 3).join(', ')}${oversizedPaths.length > 3 ? ', …' : ''}.` : ''}${missingPaths.length ? ` ${missingPaths.length} missing or renamed local path${missingPaths.length === 1 ? '' : 's'} still have Drive copies; review them manually.` : ''}`
-            : `Sync complete · ${imported} updated in Drive · ${downloaded} written to disk.${missingPaths.length ? ` ${missingPaths.length} missing or renamed local path${missingPaths.length === 1 ? '' : 's'} still have Drive copies; review them manually.` : ''}`,
-          failed || missingPaths.length > 0 ? 'warn' : 'ok'
-        );
-      }
-    } catch (err) {
-      recordDiagnostic('fs.batchSync', err);
-      const message = err instanceof Error ? err.message : 'Folder sync failed.';
-      setFsError(message);
-      if (manual) onNotify(message, 'err');
-    } finally {
-      syncLockRef.current = false;
-      if (mountedRef.current) setSyncing(false);
-    }
-  }, [activeFolder, mountedRef, onImportedToDrive, onNotify]);
-
-  const resolveSyncConflict = async (choice: 'local' | 'drive' | 'both') => {
-    const conflict = syncConflictRef.current;
-    if (!activeFolder || !conflict) return;
-    setSyncing(true);
-    try {
-      const latestNode = await db.driveNodes.get(conflict.node.id);
-      if (!latestNode || latestNode.type !== 'file') {
-        throw new Error('The Drive copy was removed while resolving this conflict.');
-      }
-      const latestFile = await (conflict.entry.handle as FileSystemFileHandle).getFile();
-      if (latestFile.size > MAX_SYNC_FILE_BYTES) {
-        throw new Error('Local sync files over 64 MiB are not supported.');
-      }
-      const latestLocalHash = await sha256OffThread(await latestFile.arrayBuffer());
-      const storedFolder = await db.linkedFolders.get(activeFolder.id);
-      const manifest = {
-        ...(syncManifestRef.current?.folderId === activeFolder.id
-          ? syncManifestRef.current.manifest
-          : storedFolder?.syncManifest ?? activeFolder.syncManifest ?? {}),
-      };
-      if (choice === 'local') {
-        const updated = await replaceEncryptedDriveFile(latestNode, latestFile);
-        manifest[conflict.path] = {
-          nodeId: updated.id,
-          localHash: updated.sha256,
-          driveHash: updated.sha256,
-          localSize: latestFile.size,
-          localModifiedAt: latestFile.lastModified,
-          lastSyncedAt: Date.now(),
-        };
-      } else if (choice === 'drive') {
-        if (latestNode.size > MAX_SYNC_FILE_BYTES) {
-          throw new Error('Drive sync files over 64 MiB are not supported.');
-        }
-        const plaintext = await readDecryptedDriveFile(latestNode);
-        await writeLocalBinaryFile(
-          conflict.parentHandle,
-          conflict.entry.name,
-          new Blob([plaintext], { type: latestNode.mimeType })
-        );
-        const replacedFile = await (conflict.entry.handle as FileSystemFileHandle).getFile();
-        const replacedHash = await sha256OffThread(await replacedFile.arrayBuffer());
-        manifest[conflict.path] = {
-          nodeId: latestNode.id,
-          localHash: replacedHash,
-          driveHash: latestNode.sha256,
-          localSize: replacedFile.size,
-          localModifiedAt: replacedFile.lastModified,
-          lastSyncedAt: Date.now(),
-        };
-      } else {
-        // Keep both versions in place and checkpoint each side independently.
-        manifest[conflict.path] = {
-          nodeId: latestNode.id,
-          localHash: latestLocalHash,
-          driveHash: latestNode.sha256,
-          localSize: latestFile.size,
-          localModifiedAt: latestFile.lastModified,
-          lastSyncedAt: Date.now(),
-        };
-      }
-      await db.linkedFolders.update(activeFolder.id, {
-        syncManifest: manifest,
-        lastAccessedAt: Date.now(),
-        permissionHint: 'granted',
-      });
-      syncManifestRef.current = { folderId: activeFolder.id, manifest };
-      syncConflictRef.current = null;
-      setSyncConflict(null);
-      setLastSyncAt(Date.now());
-      if (choice === 'local') onImportedToDrive();
-      onNotify(
-        choice === 'local'
-          ? `Kept the local version of "${conflict.path}".`
-          : choice === 'drive'
-            ? `Restored the Drive version of "${conflict.path}" to disk.`
-            : `Kept one copy of "${conflict.path}" at each endpoint.`,
-        'ok'
-      );
-      window.setTimeout(() => void runFolderSync(), 0);
-    } catch (err) {
-      recordDiagnostic('fs.resolveConflict', err);
-      onNotify(err instanceof Error ? err.message : 'Could not resolve the file conflict.', 'err');
-    } finally {
-      setSyncing(false);
-    }
-  };
-
-  useEffect(() => {
-    if (!activeFolder || !activeFolder.backgroundSyncEnabled || permissionState !== 'granted') return;
-    void runFolderSync();
-    const intervalId = window.setInterval(() => {
-      if (document.visibilityState === 'visible') void runFolderSync();
-    }, 60_000);
-    const onVisible = () => {
-      if (document.visibilityState === 'visible') void runFolderSync();
-    };
-    document.addEventListener('visibilitychange', onVisible);
-    return () => {
-      window.clearInterval(intervalId);
-      document.removeEventListener('visibilitychange', onVisible);
-    };
-  }, [activeFolder?.backgroundSyncEnabled, activeFolder?.id, permissionState, runFolderSync]);
-
   useEffect(() => {
     if (!activeFolder) {
       setStack([]);
@@ -538,6 +190,7 @@ export const MountedFoldersView: React.FC<MountedFoldersViewProps> = ({
       const now = Date.now();
       const rec: LinkedFolderRecord = {
         id: `mount-${randomId(6)}`,
+        vaultId: getActiveVaultId(),
         label: handle.name || 'Local Folder',
         handle,
         createdAt: now,
@@ -583,23 +236,6 @@ export const MountedFoldersView: React.FC<MountedFoldersViewProps> = ({
     }
     await loadLinkedFolders();
     onNotify(`Unmounted "${folder.label}". Your disk files were not modified.`, 'neutral');
-  };
-
-  const handleToggleBackgroundSync = async () => {
-    if (!activeFolder) return;
-    const enabled = !activeFolder.backgroundSyncEnabled;
-    await db.linkedFolders.update(activeFolder.id, { backgroundSyncEnabled: enabled });
-    setFolders((prev) =>
-      prev.map((folder) =>
-        folder.id === activeFolder.id ? { ...folder, backgroundSyncEnabled: enabled } : folder
-      )
-    );
-    onNotify(
-      enabled
-        ? `Auto sync enabled for "${activeFolder.label}" while this Drive screen is open and the tab is visible.`
-        : `Auto sync paused for "${activeFolder.label}".`,
-      'neutral'
-    );
   };
 
   const handleEnterSubdir = (entry: LocalFsEntry) => {
@@ -767,6 +403,109 @@ export const MountedFoldersView: React.FC<MountedFoldersViewProps> = ({
     onNotify(`Imported ${count} file${count === 1 ? '' : 's'} into encrypted Drive.`, 'ok');
   };
 
+  // Batch Sync & Conflict Resolution Handlers
+  const runSyncScan = useCallback(
+    async (openModal = true) => {
+      if (!activeFolder || permissionState !== 'granted') return;
+      setScanningSync(true);
+      setSyncProgress(null);
+      try {
+        const summary = await scanFolderSyncDiff(
+          activeFolder.id,
+          currentDir?.handle ?? activeFolder.handle
+        );
+        if (!mountedRef.current) return;
+        setSyncSummary(summary);
+        setSyncItems(summary.items);
+        if (openModal) setSyncModalOpen(true);
+      } catch (err) {
+        recordDiagnostic('sync.scan', err);
+        onNotify('Failed to scan folder differences.', 'err');
+      } finally {
+        if (mountedRef.current) setScanningSync(false);
+      }
+    },
+    [activeFolder, currentDir?.handle, permissionState, mountedRef, onNotify]
+  );
+
+  const handleRunBatchSync = useCallback(
+    async (itemsOverride?: SyncDiffItem[], silent = false) => {
+      if (!activeFolder || syncRunning) return;
+      const targetHandle = currentDir?.handle ?? activeFolder.handle;
+      const toRun = itemsOverride ?? syncItems;
+      const controller = new AbortController();
+      syncAbortRef.current = controller;
+      setSyncRunning(true);
+      try {
+        const result = await executeBatchSync(activeFolder.id, targetHandle, toRun, {
+          signal: controller.signal,
+          onProgress: (p) => {
+            if (mountedRef.current) setSyncProgress({ ...p });
+          },
+        });
+        if (!mountedRef.current) return;
+        setLastSyncLabel(
+          `Synced ${result.pulled} in · ${result.pushed} out${
+            result.conflictsCopied > 0 ? ` · ${result.conflictsCopied} dual-copied` : ''
+          }`
+        );
+        onImportedToDrive();
+        await refreshDir(targetHandle);
+        if (!silent) {
+          onNotify(
+            result.errors.length > 0
+              ? `Batch sync completed with ${result.errors.length} error(s).`
+              : `Sync complete (${result.pulled} pulled, ${result.pushed} pushed, ${result.conflictsCopied} preserved as both).`,
+            result.errors.length > 0 ? 'warn' : 'ok'
+          );
+        }
+        const refreshed = await scanFolderSyncDiff(activeFolder.id, targetHandle);
+        if (mountedRef.current) {
+          setSyncSummary(refreshed);
+          setSyncItems(refreshed.items);
+        }
+      } finally {
+        syncAbortRef.current = null;
+        if (mountedRef.current) setSyncRunning(false);
+      }
+    },
+    [activeFolder, currentDir?.handle, syncItems, syncRunning, mountedRef, onImportedToDrive, refreshDir, onNotify]
+  );
+
+  // Background auto-sync (never silently overwrites conflicts)
+  useEffect(() => {
+    if (!autoSyncSec || !activeFolder || permissionState !== 'granted') return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState !== 'visible' || syncRunning) return;
+      void (async () => {
+        try {
+          const targetHandle = currentDir?.handle ?? activeFolder.handle;
+          const summary = await scanFolderSyncDiff(activeFolder.id, targetHandle);
+          if (!mountedRef.current) return;
+          setSyncSummary(summary);
+          setSyncItems(summary.items);
+          if (summary.conflictCount > 0) {
+            setLastSyncLabel(`${summary.conflictCount} conflict(s) paused auto-sync`);
+            return;
+          }
+          const pending = summary.items.filter((i) => i.kind === 'pull' || i.kind === 'push');
+          if (pending.length > 0) {
+            await handleRunBatchSync(summary.items, true);
+          }
+        } catch (err) {
+          recordDiagnostic('sync.background', err);
+        }
+      })();
+    }, autoSyncSec * 1000);
+    return () => window.clearInterval(timer);
+  }, [autoSyncSec, activeFolder, currentDir?.handle, permissionState, syncRunning, mountedRef, handleRunBatchSync]);
+
+  const setConflictBulk = (resolution: ConflictResolution) => {
+    setSyncItems((prev) =>
+      prev.map((item) => (item.kind === 'conflict' ? { ...item, resolution } : item))
+    );
+  };
+
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <input
@@ -823,35 +562,34 @@ export const MountedFoldersView: React.FC<MountedFoldersViewProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {activeFolder && permissionState === 'granted' && (
+          {currentDir && permissionState === 'granted' && (
             <>
-              <span className="hidden text-[10.5px] sm:inline" style={{ color: 'var(--text-faint)' }}>
-                {syncing
-                  ? `Syncing ${syncProgress.done}/${syncProgress.total}`
-                  : missingLocalPaths > 0
-                    ? `${missingLocalPaths} missing/renamed · Drive copy kept`
-                  : activeFolder.backgroundSyncEnabled
-                    ? 'Auto sync · open & visible'
-                    : lastSyncAt
-                    ? `Synced ${new Date(lastSyncAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`
-                    : 'Auto sync off'}
-              </span>
-              <Button variant="secondary" size="xs" onClick={() => void handleToggleBackgroundSync()}>
-                {activeFolder.backgroundSyncEnabled ? 'Pause Auto' : 'Enable Auto'}
-              </Button>
+              <select
+                aria-label="Background auto-sync interval"
+                value={autoSyncSec}
+                onChange={(e) => setAutoSyncSec(Number(e.target.value))}
+                className="h-[26px] rounded-[6px] border px-2 text-[11px] outline-none"
+                style={{
+                  borderColor: 'var(--border-hairline)',
+                  backgroundColor: 'var(--bg-input)',
+                  color: 'var(--text-secondary)',
+                }}
+              >
+                <option value={0}>Auto-sync: Off</option>
+                <option value={30}>Auto-sync: 30s</option>
+                <option value={60}>Auto-sync: 1m</option>
+                <option value={300}>Auto-sync: 5m</option>
+              </select>
               <Button
                 variant="secondary"
                 size="xs"
-                disabled={syncing || Boolean(syncConflict)}
-                onClick={() => void runFolderSync(true)}
+                disabled={scanningSync || syncRunning}
+                onClick={() => void runSyncScan(true)}
               >
-                <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} strokeWidth={1.5} />
-                {syncing ? 'Syncing' : 'Sync Now'}
+                <ArrowLeftRight className="h-3.5 w-3.5" strokeWidth={1.5} />
+                {scanningSync ? 'Scanning…' : 'Sync'}
+                {syncSummary && syncSummary.conflictCount > 0 ? ` (${syncSummary.conflictCount}!)` : ''}
               </Button>
-            </>
-          )}
-          {currentDir && permissionState === 'granted' && (
-            <>
               <Button variant="secondary" size="xs" onClick={() => setNewFileOpen(true)}>
                 <FilePlus2 className="h-3.5 w-3.5" strokeWidth={1.5} />
                 New File
@@ -879,6 +617,27 @@ export const MountedFoldersView: React.FC<MountedFoldersViewProps> = ({
           </Button>
         </div>
       </div>
+
+      {lastSyncLabel && (
+        <div
+          className="flex items-center justify-between gap-2 border-b px-4 py-1.5 text-[11px]"
+          style={{
+            borderColor: 'var(--border-hairline)',
+            backgroundColor: 'var(--bg-rail)',
+            color: 'var(--text-muted)',
+          }}
+        >
+          <span className="font-mono-tabular">{lastSyncLabel}</span>
+          <button
+            type="button"
+            onClick={() => setLastSyncLabel('')}
+            className="text-[11px] hover:underline"
+            style={{ color: 'var(--text-faint)' }}
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {/* Body Layout: Mounted List Rail + Entries */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
@@ -922,7 +681,7 @@ export const MountedFoldersView: React.FC<MountedFoldersViewProps> = ({
                       size="xs"
                       aria-label={`Unmount ${folder.label}`}
                       title="Unmount folder"
-                      className="opacity-0 transition-opacity group-hover:opacity-100"
+                      className="opacity-75 transition-opacity sm:opacity-0 sm:group-hover:opacity-100"
                       onClick={() => void handleUnmount(folder)}
                     >
                       <Unlink className="h-3 w-3" strokeWidth={1.5} />
@@ -972,7 +731,7 @@ export const MountedFoldersView: React.FC<MountedFoldersViewProps> = ({
             <EmptyState
               icon={<FolderOpen className="h-5 w-5" strokeWidth={1.5} />}
               title="Mount a local folder"
-              description="Link a real folder on your computer for direct read and write access inside nWokspace without copying everything into IndexedDB."
+              description="Link a real folder on your computer for direct read and write access inside Afno Drive without copying everything into IndexedDB."
               action={
                 <div className="flex flex-wrap items-center justify-center gap-2">
                   <Button variant="primary" size="sm" onClick={() => void handleMountFolder()}>
@@ -1001,7 +760,7 @@ export const MountedFoldersView: React.FC<MountedFoldersViewProps> = ({
               {[0, 1, 2, 3].map((i) => (
                 <div
                   key={i}
-                  className="h-[42px] animate-pulse rounded-[6px] border"
+                  className="h-[42px] rounded-[6px] border"
                   style={{
                     borderColor: 'var(--border-hairline)',
                     backgroundColor: 'var(--bg-rail)',
@@ -1168,52 +927,6 @@ export const MountedFoldersView: React.FC<MountedFoldersViewProps> = ({
         </div>
       </ModalFrame>
 
-      {/* Sync Conflict Modal */}
-      <ModalFrame
-        open={Boolean(syncConflict)}
-        onClose={() => undefined}
-        ariaLabel={syncConflict ? `Resolve sync conflict for ${syncConflict.path}` : 'Resolve sync conflict'}
-        maxWidthClass="max-w-lg"
-      >
-        {syncConflict && (
-          <div className="space-y-4 p-5">
-            <div>
-              <h3 className="text-[14px] font-semibold">Both copies changed</h3>
-              <p className="mt-1 break-all text-xs" style={{ color: 'var(--text-muted)' }}>
-                {syncConflict.path}
-              </p>
-              <p className="mt-3 text-xs leading-relaxed" style={{ color: 'var(--text-muted)' }}>
-                The local file and encrypted Drive copy have both changed since their last sync. Choose which copy to use, or keep both: one copy on this device and one copy in encrypted Drive.
-              </p>
-            </div>
-            <div
-              className="grid gap-2 rounded-[8px] border p-3 text-[11.5px] sm:grid-cols-2"
-              style={{ borderColor: 'var(--border-hairline)', backgroundColor: 'var(--bg-rail)' }}
-            >
-              <div>
-                <p className="font-medium">On this device</p>
-                <p style={{ color: 'var(--text-faint)' }}>{formatBytes(syncConflict.file.size)}</p>
-              </div>
-              <div>
-                <p className="font-medium">Encrypted Drive</p>
-                <p style={{ color: 'var(--text-faint)' }}>{formatBytes(syncConflict.node.size)}</p>
-              </div>
-            </div>
-            <div className="flex flex-wrap justify-end gap-2">
-              <Button variant="secondary" size="sm" disabled={syncing} onClick={() => void resolveSyncConflict('both')}>
-                Keep Both
-              </Button>
-              <Button variant="secondary" size="sm" disabled={syncing} onClick={() => void resolveSyncConflict('drive')}>
-                Use Drive Copy
-              </Button>
-              <Button variant="primary" size="sm" disabled={syncing} onClick={() => void resolveSyncConflict('local')}>
-                Use Local Copy
-              </Button>
-            </div>
-          </div>
-        )}
-      </ModalFrame>
-
       {/* Confirm Delete Modal */}
       <ModalFrame
         open={Boolean(deleteTarget)}
@@ -1224,7 +937,7 @@ export const MountedFoldersView: React.FC<MountedFoldersViewProps> = ({
         <div className="space-y-4 p-5">
           <h3 className="text-[14px] font-semibold">Delete from disk?</h3>
           <p className="text-xs leading-relaxed" style={{ color: 'var(--text-muted)' }}>
-            This permanently removes <strong style={{ color: 'var(--text-primary)' }}>{deleteTarget?.name}</strong> from your mounted local folder. It bypasses nWokspace Trash.
+            This permanently removes <strong style={{ color: 'var(--text-primary)' }}>{deleteTarget?.name}</strong> from your mounted local folder. It bypasses Afno Trash.
           </p>
           <div className="flex justify-end gap-2">
             <Button variant="ghost" size="sm" onClick={() => setDeleteTarget(null)}>
@@ -1333,6 +1046,197 @@ export const MountedFoldersView: React.FC<MountedFoldersViewProps> = ({
             </div>
           </div>
         )}
+      </ModalFrame>
+
+      {/* Batch Sync & Conflict Resolution Modal */}
+      <ModalFrame
+        open={syncModalOpen}
+        onClose={() => {
+          if (!syncRunning) setSyncModalOpen(false);
+        }}
+        ariaLabel="Batch sync and conflict resolution"
+        maxWidthClass="max-w-2xl"
+      >
+        <div className="flex flex-col">
+          <div
+            className="flex items-center justify-between gap-3 border-b px-5 py-3.5"
+            style={{ borderColor: 'var(--border-hairline)' }}
+          >
+            <div>
+              <h3 className="text-[14px] font-semibold">Batch Sync & Conflict Resolution</h3>
+              <p className="mt-0.5 text-xs" style={{ color: 'var(--text-muted)' }}>
+                {syncSummary
+                  ? `${syncSummary.pullCount} to pull · ${syncSummary.pushCount} to push · ${syncSummary.conflictCount} conflicts · ${syncSummary.syncedCount} in sync`
+                  : 'Compare mounted local folder with encrypted Drive.'}
+              </p>
+            </div>
+            <IconButton
+              size="xs"
+              aria-label="Close sync dialog"
+              disabled={syncRunning}
+              onClick={() => setSyncModalOpen(false)}
+            >
+              <X className="h-3.5 w-3.5" strokeWidth={1.5} />
+            </IconButton>
+          </div>
+
+          {syncSummary && syncSummary.conflictCount > 0 && (
+            <div
+              className="flex flex-wrap items-center justify-between gap-2 border-b px-5 py-2.5 text-xs"
+              style={{
+                borderColor: 'var(--border-hairline)',
+                backgroundColor: 'var(--semantic-warn-subtle)',
+              }}
+            >
+              <span className="flex items-center gap-2 font-medium" style={{ color: 'var(--semantic-warn)' }}>
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
+                Both sides changed — choose how to resolve conflicts
+              </span>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Button variant="secondary" size="xs" onClick={() => setConflictBulk('keep_both')}>
+                  Keep Both
+                </Button>
+                <Button variant="secondary" size="xs" onClick={() => setConflictBulk('keep_disk')}>
+                  Prefer Disk
+                </Button>
+                <Button variant="secondary" size="xs" onClick={() => setConflictBulk('keep_drive')}>
+                  Prefer Drive
+                </Button>
+              </div>
+            </div>
+          )}
+
+          <div className="max-h-[360px] divide-y overflow-y-auto" style={{ borderColor: 'var(--border-hairline)' }}>
+            {syncItems.length === 0 ? (
+              <p className="px-5 py-10 text-center text-xs" style={{ color: 'var(--text-faint)' }}>
+                No top-level files found on either side yet.
+              </p>
+            ) : (
+              syncItems.map((item) => (
+                <div
+                  key={item.id}
+                  className="flex flex-wrap items-center justify-between gap-3 px-5 py-2.5 text-xs"
+                  style={{ borderColor: 'var(--border-hairline)' }}
+                >
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate font-medium" style={{ color: 'var(--text-primary)' }}>
+                      {item.name}
+                    </p>
+                    <p className="font-mono-tabular mt-0.5 text-[11px]" style={{ color: 'var(--text-faint)' }}>
+                      {item.kind === 'conflict'
+                        ? 'Conflict'
+                        : item.kind === 'pull'
+                          ? 'Disk → Drive'
+                          : item.kind === 'push'
+                            ? 'Drive → Disk'
+                            : 'In sync'}
+                      {item.diskSize !== undefined ? ` · Disk ${formatBytes(item.diskSize)}` : ''}
+                      {item.driveSize !== undefined ? ` · Drive ${formatBytes(item.driveSize)}` : ''}
+                      {item.diskModifiedAt ? ` · ${formatRelativeTime(item.diskModifiedAt)}` : ''}
+                    </p>
+                  </div>
+                  {item.kind === 'synced' ? (
+                    <span className="font-mono-tabular text-[11px]" style={{ color: 'var(--semantic-ok)' }}>
+                      Verified
+                    </span>
+                  ) : (
+                    <select
+                      aria-label={`Resolution for ${item.name}`}
+                      value={item.resolution}
+                      disabled={syncRunning}
+                      onChange={(e) => {
+                        const val = e.target.value as ConflictResolution;
+                        setSyncItems((prev) =>
+                          prev.map((row) => (row.id === item.id ? { ...row, resolution: val } : row))
+                        );
+                      }}
+                      className="h-[26px] rounded-[6px] border px-2 text-[11px] outline-none"
+                      style={{
+                        borderColor:
+                          item.kind === 'conflict' ? 'var(--semantic-warn)' : 'var(--border-hairline)',
+                        backgroundColor: 'var(--bg-input)',
+                        color: 'var(--text-primary)',
+                      }}
+                    >
+                      {item.diskHandle && <option value="keep_disk">Keep Disk (→ Drive)</option>}
+                      {item.driveNode && <option value="keep_drive">Keep Drive (→ Disk)</option>}
+                      {item.diskHandle && item.driveNode && (
+                        <option value="keep_both">Keep Both (conflict copy)</option>
+                      )}
+                      <option value="skip">Skip</option>
+                    </select>
+                  )}
+                </div>
+              ))
+            )}
+          </div>
+
+          {syncProgress && (
+            <div
+              className="space-y-1.5 border-t px-5 py-3 text-xs"
+              style={{ borderColor: 'var(--border-hairline)', backgroundColor: 'var(--bg-rail)' }}
+            >
+              <div className="flex items-center justify-between font-mono-tabular text-[11px]">
+                <span style={{ color: 'var(--text-secondary)' }}>
+                  {syncRunning ? `Syncing ${syncProgress.currentName}…` : 'Sync finished'}
+                </span>
+                <span style={{ color: 'var(--text-faint)' }}>
+                  {syncProgress.completed} / {syncProgress.total}
+                </span>
+              </div>
+              <div className="h-1.5 w-full overflow-hidden rounded-full" style={{ backgroundColor: 'var(--bg-active)' }}>
+                <div
+                  className="h-full transition-all"
+                  style={{
+                    width: `${syncProgress.total > 0 ? Math.round((syncProgress.completed / syncProgress.total) * 100) : 100}%`,
+                    backgroundColor: 'var(--accent)',
+                  }}
+                />
+              </div>
+              {syncProgress.errors.length > 0 && (
+                <p className="text-[11px]" style={{ color: 'var(--semantic-err)' }}>
+                  {syncProgress.errors[0]}
+                </p>
+              )}
+            </div>
+          )}
+
+          <div
+            className="flex items-center justify-between gap-2 border-t px-5 py-3"
+            style={{ borderColor: 'var(--border-hairline)' }}
+          >
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={syncRunning}
+              onClick={() => void runSyncScan(true)}
+            >
+              <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.5} />
+              Re-scan
+            </Button>
+            <div className="flex items-center gap-2">
+              {syncRunning ? (
+                <Button variant="danger" size="sm" onClick={() => syncAbortRef.current?.abort()}>
+                  Cancel Batch
+                </Button>
+              ) : (
+                <>
+                  <Button variant="ghost" size="sm" onClick={() => setSyncModalOpen(false)}>
+                    Close
+                  </Button>
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    disabled={syncItems.filter((i) => i.kind !== 'synced' && i.resolution !== 'skip').length === 0}
+                    onClick={() => void handleRunBatchSync()}
+                  >
+                    Run Batch Sync ({syncItems.filter((i) => i.kind !== 'synced' && i.resolution !== 'skip').length})
+                  </Button>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
       </ModalFrame>
     </div>
   );

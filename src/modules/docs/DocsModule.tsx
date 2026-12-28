@@ -5,6 +5,9 @@ import Collaboration from '@tiptap/extension-collaboration';
 import Placeholder from '@tiptap/extension-placeholder';
 import TaskList from '@tiptap/extension-task-list';
 import TaskItem from '@tiptap/extension-task-item';
+import { Table, TableRow, TableHeader, TableCell } from '@tiptap/extension-table';
+import { EncryptedPhotoNode } from '../../components/docs/EncryptedPhotoNode';
+import { PhotoEmbedPicker } from '../../components/docs/PhotoEmbedPicker';
 import {
   AlignCenter,
   ArrowLeft,
@@ -21,22 +24,30 @@ import {
   Heading3,
   History,
   Italic,
+  Image as ImageIcon,
   KeyRound,
   LayoutTemplate,
   Link2,
   List,
   ListOrdered,
+  ListTodo,
   ListTree,
+  Lock,
+  MapPin,
   Minimize,
   Minus,
+  Network,
   Pin,
+  Printer,
   Quote,
   RefreshCw,
   RotateCcw,
   Save,
   Search,
   SquareCode,
+  Table2,
   Trash2,
+  Unlock,
   Upload,
   UserMinus,
   UserPlus,
@@ -45,15 +56,14 @@ import {
 } from 'lucide-react';
 import {
   OWASP_PBKDF2_ITERATIONS,
-  b64ToBytes,
   decryptDocSnapshot,
   encryptDocSnapshot,
   generateEpochKeyB64,
   randomB64,
   randomId,
 } from '../../core/crypto';
-import { copySensitiveText } from '../../core/clipboard';
 import { db, formatBytes, formatRelativeTime } from '../../core/db';
+import { filterByVault, getActiveVaultId } from '../../core/vaultScope';
 import { safeDbQuery, useMountedRef } from '../../core/safeAsync';
 import { DOC_TEMPLATES, type DocTemplate } from '../../core/docTemplates';
 import { seedPersistedDocUpdate } from '../../core/dexieYjsPersistence';
@@ -62,6 +72,8 @@ import {
   slugifyFilename,
   wrapStandaloneHtml,
 } from '../../core/exportHelpers';
+import { indexUnlockedDocHtml, removeIndexedDocHtml } from '../../core/fullTextSearch';
+import { sanitizeHtml } from '../../core/htmlSanitizer';
 import { recordRecentItem } from '../../core/recentItems';
 import { downloadTextFile } from '../../core/selfHost';
 import { zeroizeBytes } from '../../core/sessionDek';
@@ -80,15 +92,39 @@ import {
   type AwarenessPeerState,
   type YjsTrysteroSession,
 } from '../../transport/yjsTrysteroProvider';
+import {
+  clearUnlockedDoc,
+  getUnlockedDocHtml,
+  lockDocContent,
+  unlockDocContent,
+} from '../../core/docLock';
+import { readEncryptedBlob } from '../../core/opfsStorage';
+import { decryptFileOffThread } from '../../core/workerClient';
+import { CommentsPanel } from '../../components/CommentsPanel';
 import { StatusMark } from '../../components/ui/marks';
 import {
+  AdaptiveInspector,
   Button,
   EmptyState,
   IconButton,
   Input,
   MetaLine,
   ModalFrame,
+  SegmentedControl,
 } from '../../components/ui/primitives';
+import { recordActivity } from '../../core/activityLog';
+import { DocDiffModal } from './DocDiffModal';
+import { markdownToHtml } from './docMarkdown';
+import { KnowledgeGraphView } from './KnowledgeGraphView';
+import { TasksPanel } from './TasksPanel';
+
+function saveDocHtmlIndexEntry(docId: string, html: string | null): void {
+  if (html === null) {
+    removeIndexedDocHtml(docId);
+  } else {
+    indexUnlockedDocHtml(docId, html.slice(0, 60_000));
+  }
+}
 
 interface DocsModuleProps {
   vault: VaultRecord | null;
@@ -126,34 +162,6 @@ interface SlashCommandItem {
   keywords: string;
   icon: React.ReactNode;
   run: (chain: any) => void;
-}
-
-function createDocInvite(doc: DocRecord): string {
-  return `nwdoc://join?room=${encodeURIComponent(doc.roomId)}&epoch=${doc.epoch}#${doc.epochKeyB64}`;
-}
-
-function parseDocInvite(value: string): { roomId: string; epoch: number; epochKeyB64: string } | null {
-  try {
-    if (value.length > 2048) return null;
-    const invite = new URL(value);
-    const roomId = invite.searchParams.get('room') ?? '';
-    const epoch = Number(invite.searchParams.get('epoch'));
-    const epochKeyB64 = invite.hash.slice(1);
-    if (
-      invite.protocol !== 'nwdoc:' ||
-      invite.hostname !== 'join' ||
-      !/^[a-zA-Z0-9_-]{1,128}$/.test(roomId) ||
-      !Number.isSafeInteger(epoch) ||
-      epoch < 1 ||
-      !epochKeyB64 ||
-      b64ToBytes(epochKeyB64).byteLength !== 32
-    ) {
-      return null;
-    }
-    return { roomId, epoch, epochKeyB64 };
-  } catch {
-    return null;
-  }
 }
 
 const SLASH_COMMANDS: SlashCommandItem[] = [
@@ -229,6 +237,30 @@ const SLASH_COMMANDS: SlashCommandItem[] = [
     icon: <Minus className="h-3.5 w-3.5" strokeWidth={1.5} />,
     run: (c) => c.setHorizontalRule().run(),
   },
+  {
+    id: 'table',
+    label: 'Table',
+    hint: '3×3 structured grid with header',
+    keywords: 'table grid spreadsheet columns rows',
+    icon: <Table2 className="h-3.5 w-3.5" strokeWidth={1.5} />,
+    run: (c) => c.insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run(),
+  },
+  {
+    id: 'callout',
+    label: 'Callout',
+    hint: 'Highlighted note or warning box',
+    keywords: 'callout note info warning tip alert',
+    icon: <Quote className="h-3.5 w-3.5" strokeWidth={1.5} />,
+    run: (c) => c.toggleBlockquote().insertContent('Note: ').run(),
+  },
+  {
+    id: 'photo',
+    label: 'Encrypted Photo',
+    hint: 'Embed reference from Photos / Drive',
+    keywords: 'photo image picture embed media drive',
+    icon: <ImageIcon className="h-3.5 w-3.5" strokeWidth={1.5} />,
+    run: () => undefined,
+  },
 ];
 
 interface EditorBridge {
@@ -248,6 +280,8 @@ const CollaboratorEditor: React.FC<{
   editorBridgeRef: React.MutableRefObject<EditorBridge | null>;
   onStatsChange: (stats: EditorLiveStats) => void;
   onContentPreview: (text: string) => void;
+  onHtmlSnapshot?: (html: string) => void;
+  onOpenInsertMedia?: () => void;
   onNotify: (msg: string, tone?: 'neutral' | 'ok' | 'warn' | 'err') => void;
 }> = ({
   session,
@@ -259,6 +293,8 @@ const CollaboratorEditor: React.FC<{
   editorBridgeRef,
   onStatsChange,
   onContentPreview,
+  onHtmlSnapshot,
+  onOpenInsertMedia,
   onNotify,
 }) => {
   const [slashState, setSlashState] = useState<{
@@ -271,6 +307,7 @@ const CollaboratorEditor: React.FC<{
     index: number;
   }>({ open: false, query: '', from: 0, to: 0, top: 0, left: 0, index: 0 });
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const [photoPickerOpen, setPhotoPickerOpen] = useState(false);
   const [stats, setStats] = useState<EditorLiveStats>({
     words: 0,
     chars: 0,
@@ -334,18 +371,26 @@ const CollaboratorEditor: React.FC<{
         TaskItem.configure({
           nested: true,
         }),
+        Table.configure({ resizable: false }),
+        TableRow,
+        TableHeader,
+        TableCell,
+        EncryptedPhotoNode,
         Collaboration.configure({
           document: session.doc,
           field: 'default',
         }),
         Placeholder.configure({
           placeholder:
-            'Start writing, or type / for headings, checklists, code blocks, and dividers…',
+            'Start writing, or type / for headings, checklists, tables, callouts, and dividers…',
         }),
       ],
       onUpdate: ({ editor: ed }) => {
         const plain = ed.getText().trim().slice(0, 140);
         onContentPreviewRef.current(plain);
+        if (!docRecord.lockMeta && onHtmlSnapshot) {
+          onHtmlSnapshot(ed.getHTML());
+        }
         const nextStats = extractStats(ed);
         setStats(nextStats);
         onStatsChangeRef.current(nextStats);
@@ -466,6 +511,12 @@ const CollaboratorEditor: React.FC<{
   const applySlashCommand = useCallback(
     (item?: SlashCommandItem) => {
       if (!editor || !item) return;
+      if (item.id === 'photo') {
+        editor.chain().focus().deleteRange({ from: slashState.from, to: slashState.to }).run();
+        setSlashState((prev) => ({ ...prev, open: false, query: '', index: 0 }));
+        setPhotoPickerOpen(true);
+        return;
+      }
       const chain = editor
         .chain()
         .focus()
@@ -507,7 +558,7 @@ const CollaboratorEditor: React.FC<{
   return (
     <div className="flex h-full flex-col">
       <div
-        className="flex flex-wrap items-center gap-0.5 border-b px-5 py-1.5"
+        className="nw-scroll-x flex flex-nowrap items-center gap-0.5 border-b px-3 py-1.5 sm:flex-wrap sm:px-5"
         style={{ borderColor: 'var(--border-hairline)', backgroundColor: 'var(--bg-rail)' }}
       >
         {toolbarBtn(editor.isActive('bold'), 'Bold', () => editor.chain().focus().toggleBold().run(), <Bold className="h-3.5 w-3.5" strokeWidth={1.5} />)}
@@ -520,8 +571,21 @@ const CollaboratorEditor: React.FC<{
         {toolbarBtn(editor.isActive('bulletList'), 'Bullet list', () => editor.chain().focus().toggleBulletList().run(), <List className="h-3.5 w-3.5" strokeWidth={1.5} />)}
         {toolbarBtn(editor.isActive('orderedList'), 'Numbered list', () => editor.chain().focus().toggleOrderedList().run(), <ListOrdered className="h-3.5 w-3.5" strokeWidth={1.5} />)}
         {toolbarBtn(editor.isActive('taskList'), 'Task checklist', () => editor.chain().focus().toggleTaskList().run(), <CheckSquare className="h-3.5 w-3.5" strokeWidth={1.5} />)}
-        {toolbarBtn(editor.isActive('blockquote'), 'Quote', () => editor.chain().focus().toggleBlockquote().run(), <Quote className="h-3.5 w-3.5" strokeWidth={1.5} />)}
+        {toolbarBtn(editor.isActive('blockquote'), 'Quote / Callout', () => editor.chain().focus().toggleBlockquote().run(), <Quote className="h-3.5 w-3.5" strokeWidth={1.5} />)}
         {toolbarBtn(editor.isActive('codeBlock'), 'Code block', () => editor.chain().focus().toggleCodeBlock().run(), <SquareCode className="h-3.5 w-3.5" strokeWidth={1.5} />)}
+        {toolbarBtn(
+          editor.isActive('table'),
+          'Insert 3×3 table',
+          () => editor.chain().focus().insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run(),
+          <Table2 className="h-3.5 w-3.5" strokeWidth={1.5} />
+        )}
+        {onOpenInsertMedia &&
+          toolbarBtn(
+            false,
+            'Insert media or GPS snapshot',
+            onOpenInsertMedia,
+            <ImageIcon className="h-3.5 w-3.5" strokeWidth={1.5} />
+          )}
 
         <span className="ml-auto hidden pr-1 font-mono-tabular text-[10.5px] sm:inline" style={{ color: 'var(--text-faint)' }}>
           {stats.words} words{stats.readingMins > 0 ? ` · ${stats.readingMins}m read` : ''}
@@ -592,6 +656,23 @@ const CollaboratorEditor: React.FC<{
                   .txt
                 </span>
               </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setExportMenuOpen(false);
+                  window.setTimeout(() => window.print(), 80);
+                }}
+                className="flex w-full items-center justify-between rounded-[4px] px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-[var(--bg-hover)]"
+                style={{ color: 'var(--text-primary)' }}
+              >
+                <span className="inline-flex items-center gap-1.5">
+                  <Printer className="h-3 w-3 opacity-70" strokeWidth={1.5} />
+                  Print / Save PDF
+                </span>
+                <span className="font-mono-tabular text-[10.5px]" style={{ color: 'var(--text-faint)' }}>
+                  PDF
+                </span>
+              </button>
             </div>
           )}
         </div>
@@ -599,7 +680,7 @@ const CollaboratorEditor: React.FC<{
 
       <div
         ref={editorContainerRef}
-        className="nw-editor relative flex-1 overflow-y-auto px-6 py-8 sm:px-14 sm:py-10"
+        className="nw-editor relative flex-1 overflow-y-auto px-4 py-5 sm:px-14 sm:py-10"
         onKeyDownCapture={(e) => {
           if (!slashState.open) return;
           if (e.key === 'ArrowDown') {
@@ -636,8 +717,14 @@ const CollaboratorEditor: React.FC<{
         {/* Slash Command Menu */}
         {slashState.open && (
           <div
-            className="nw-float nw-animate-float absolute z-30 w-[236px] p-1"
-            style={{ top: slashState.top, left: slashState.left }}
+            className="nw-float nw-animate-float absolute z-30 w-[236px] max-w-[calc(100%-16px)] p-1"
+            style={{
+              top: slashState.top,
+              left: Math.max(
+                8,
+                Math.min(slashState.left, (editorContainerRef.current?.clientWidth ?? 320) - 244)
+              ),
+            }}
           >
             <p className="px-2 pb-1 pt-1 text-[10.5px] font-medium" style={{ color: 'var(--text-faint)' }}>
               Insert block
@@ -683,6 +770,20 @@ const CollaboratorEditor: React.FC<{
           </div>
         )}
       </div>
+      <PhotoEmbedPicker
+        open={photoPickerOpen}
+        onClose={() => setPhotoPickerOpen(false)}
+        onSelect={(node) => {
+          editor
+            .chain()
+            .focus()
+            .insertContent({
+              type: 'encryptedPhoto',
+              attrs: { driveNodeId: node.id, caption: node.name },
+            })
+            .run();
+        }}
+      />
     </div>
   );
 };
@@ -699,7 +800,9 @@ export const DocsModule: React.FC<DocsModuleProps> = ({
 }) => {
   const [docs, setDocs] = useState<DocRecord[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [mobileShowList, setMobileShowList] = useState(false);
+  const [mobileShowList, setMobileShowList] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 768 : false
+  );
   const [search, setSearch] = useState('');
   const [listWidth, setListWidth] = useState(prefs.listPaneWidth || 280);
   const [session, setSession] = useState<YjsTrysteroSession | null>(null);
@@ -708,6 +811,7 @@ export const DocsModule: React.FC<DocsModuleProps> = ({
   const [peerCount, setPeerCount] = useState(0);
   const [joinRoomCode, setJoinRoomCode] = useState('');
   const [newCollabHandle, setNewCollabHandle] = useState('');
+  const [newCollabRole, setNewCollabRole] = useState<'editor' | 'commenter' | 'viewer'>('editor');
   const [compacting, setCompacting] = useState(false);
   const [editorStats, setEditorStats] = useState<EditorLiveStats>({
     words: 0,
@@ -722,22 +826,38 @@ export const DocsModule: React.FC<DocsModuleProps> = ({
 
   const editorBridgeRef = useRef<EditorBridge | null>(null);
 
-  // Encrypted .nwdoc.json export / import modal state
+  // Encrypted .nwdoc.json & Markdown import modal state
   const [showExportModal, setShowExportModal] = useState(false);
   const [exportPassphrase, setExportPassphrase] = useState('');
   const [exportBusy, setExportBusy] = useState(false);
   const [showImportModal, setShowImportModal] = useState(false);
+  const [importKind, setImportKind] = useState<'encrypted' | 'markdown'>('markdown');
   const [importPassphrase, setImportPassphrase] = useState('');
   const [importFile, setImportFile] = useState<File | null>(null);
   const [importBusy, setImportBusy] = useState(false);
+  const [showDiffModal, setShowDiffModal] = useState(false);
+
+  // Docs view mode, cached HTML index, per-doc lock & media insert modals
+  const [viewMode, setViewMode] = useState<'editor' | 'tasks' | 'graph'>('editor');
+  const [docHtmlMap, setDocHtmlMap] = useState<Record<string, string>>({});
+  const [unlockedVersion, setUnlockedVersion] = useState(0);
+  const [showLockModal, setShowLockModal] = useState(false);
+  const [lockPassphrase, setLockPassphrase] = useState('');
+  const [unlockPassphrase, setUnlockPassphrase] = useState('');
+  const [lockBusy, setLockBusy] = useState(false);
+  const [showInsertMediaModal, setShowInsertMediaModal] = useState(false);
+  const [mediaDriveFiles, setMediaDriveFiles] = useState<
+    { id: string; name: string; mimeType: string; ivB64?: string; fileKeyB64?: string; storageBackend?: 'opfs' | 'idb' }[]
+  >([]);
 
   const mountedRef = useMountedRef();
   const loadDocs = useCallback(async () => {
-    const all = await safeDbQuery(
+    const raw = await safeDbQuery(
       () => db.docs.orderBy('updatedAt').reverse().toArray(),
       [],
       'docs.load'
     );
+    const all = filterByVault(raw);
     if (!mountedRef.current) return;
     all.sort((a, b) => {
       if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
@@ -796,8 +916,6 @@ export const DocsModule: React.FC<DocsModuleProps> = ({
     const s = acquireDocSession(
       activeDoc.id,
       activeDoc.roomId,
-      activeDoc.epoch,
-      activeDoc.epochKeyB64,
       {
         strategy: prefs.relayStrategy,
         customRelays: prefs.customRelays,
@@ -816,16 +934,7 @@ export const DocsModule: React.FC<DocsModuleProps> = ({
       unsubAwr();
       unsubPeers();
     };
-  }, [
-    activeDoc?.id,
-    activeDoc?.roomId,
-    activeDoc?.epoch,
-    activeDoc?.epochKeyB64,
-    vault?.handle,
-    prefs.relayStrategy,
-    prefs.customRelays,
-    prefs.turnUrls,
-  ]);
+  }, [activeDoc?.id, activeDoc?.roomId, vault?.handle, prefs.relayStrategy, prefs.customRelays, prefs.turnUrls]);
 
   const filteredDocs = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -906,6 +1015,7 @@ export const DocsModule: React.FC<DocsModuleProps> = ({
       compactedBytesEstimate: 64,
       updateCountSinceCompact: 0,
       previewText: template?.previewText ?? 'Empty collaborative document',
+      vaultId: getActiveVaultId(),
     };
     await db.docs.put(newDoc);
     if (template && template.html !== '<p></p>') {
@@ -936,6 +1046,7 @@ export const DocsModule: React.FC<DocsModuleProps> = ({
       updatedAt: now,
       pinned: false,
       snapshots: undefined,
+      vaultId: getActiveVaultId(),
     };
     await db.docs.put(copy);
     if (liveHtml) {
@@ -996,34 +1107,22 @@ export const DocsModule: React.FC<DocsModuleProps> = ({
   };
 
   const handleJoinRoom = async () => {
-    const invite = parseDocInvite(joinRoomCode.trim());
-    if (!invite) {
-      onNotify('Paste a complete nWokspace document invite link.', 'warn');
-      return;
-    }
-    const existing = docs.find((d) => d.roomId === invite.roomId);
+    const code = joinRoomCode.trim();
+    if (!code) return;
+    const existing = docs.find((d) => d.roomId === code);
     if (existing) {
-      if (existing.epoch !== invite.epoch || existing.epochKeyB64 !== invite.epochKeyB64) {
-        await db.docs.update(existing.id, {
-          epoch: invite.epoch,
-          epochKeyB64: invite.epochKeyB64,
-          updatedAt: Date.now(),
-        });
-        await loadDocs();
-      }
       setSelectedId(existing.id);
       setJoinRoomCode('');
-      setMobileShowList(false);
       return;
     }
     const now = Date.now();
     const id = `doc-${randomId(6)}`;
     const joined: DocRecord = {
       id,
-      title: `Shared Doc (${invite.roomId.slice(-6)})`,
-      roomId: invite.roomId,
-      epoch: invite.epoch,
-      epochKeyB64: invite.epochKeyB64,
+      title: `Shared Doc (${code.slice(-6)})`,
+      roomId: code,
+      epoch: 1,
+      epochKeyB64: generateEpochKeyB64(),
       collaborators: [
         {
           handle: vault?.handle ?? 'Local Workspace',
@@ -1037,13 +1136,14 @@ export const DocsModule: React.FC<DocsModuleProps> = ({
       rawBytesEstimate: 64,
       compactedBytesEstimate: 64,
       updateCountSinceCompact: 0,
-      previewText: `Connected to room ${invite.roomId}`,
+      previewText: `Connected to room ${code}`,
+      vaultId: getActiveVaultId(),
     };
     await db.docs.put(joined);
     setJoinRoomCode('');
     setSelectedId(id);
     await loadDocs();
-    onNotify('Joined the encrypted document room. Anyone with this invite can edit.', 'ok');
+    onNotify(`Joined collaborative room ${code}.`, 'ok');
   };
 
   const handleTitleChange = async (title: string) => {
@@ -1107,14 +1207,40 @@ export const DocsModule: React.FC<DocsModuleProps> = ({
       {
         handle,
         fingerprint: 'PENDING VERIFY',
-        role: 'editor' as const,
+        role: newCollabRole,
         addedAt: Date.now(),
       },
     ];
     await db.docs.update(activeDoc.id, { collaborators: next, updatedAt: Date.now() });
+    await recordActivity({
+      actorHandle: vault?.handle,
+      action: 'doc:acl_add',
+      targetKind: 'doc',
+      targetTitle: activeDoc.title,
+      detail: `${handle} (${newCollabRole})`,
+    });
     setNewCollabHandle('');
     await loadDocs();
-    onNotify(`Added ${handle}. Share a current invite link to collaborate live.`, 'ok');
+    onNotify(`Added ${handle} (${newCollabRole}). Share the room code to collaborate live.`, 'ok');
+  };
+
+  const handleChangeCollaboratorRole = async (
+    collabHandle: string,
+    role: 'editor' | 'commenter' | 'viewer'
+  ) => {
+    if (!activeDoc) return;
+    const next = activeDoc.collaborators.map((c) =>
+      c.handle === collabHandle && c.role !== 'owner' ? { ...c, role } : c
+    );
+    await db.docs.update(activeDoc.id, { collaborators: next, updatedAt: Date.now() });
+    await recordActivity({
+      actorHandle: vault?.handle,
+      action: 'doc:acl_role',
+      targetKind: 'doc',
+      targetTitle: activeDoc.title,
+      detail: `${collabHandle} -> ${role}`,
+    });
+    await loadDocs();
   };
 
   /** Removes collaborator AND rotates the document's symmetric epoch key. */
@@ -1128,6 +1254,13 @@ export const DocsModule: React.FC<DocsModuleProps> = ({
       epoch: nextEpoch,
       epochKeyB64: nextKey,
       updatedAt: Date.now(),
+    });
+    await recordActivity({
+      actorHandle: vault?.handle,
+      action: 'doc:rekey',
+      targetKind: 'doc',
+      targetTitle: activeDoc.title,
+      detail: `Removed ${handleToRemove} · rotated to Epoch ${nextEpoch}`,
     });
     await loadDocs();
     onNotify(`Removed ${handleToRemove} and rotated doc key to Epoch ${nextEpoch}.`, 'ok');
@@ -1245,6 +1378,7 @@ export const DocsModule: React.FC<DocsModuleProps> = ({
         compactedBytesEstimate: yjsUpdate.byteLength,
         updateCountSinceCompact: 0,
         previewText: 'Imported from encrypted .nwdoc.json snapshot',
+        vaultId: getActiveVaultId(),
       };
       await seedPersistedDocUpdate(id, yjsUpdate);
       await db.docs.put(importedDoc);
@@ -1256,6 +1390,60 @@ export const DocsModule: React.FC<DocsModuleProps> = ({
       onNotify(`Imported encrypted doc "${importedDoc.title}".`, 'ok');
     } catch {
       onNotify('Could not decrypt document. Check passphrase and file integrity.', 'err');
+    } finally {
+      setImportBusy(false);
+    }
+  };
+
+  const handleImportMarkdownDoc = async () => {
+    if (!importFile) {
+      onNotify('Select a .md or .txt file to import.', 'warn');
+      return;
+    }
+    setImportBusy(true);
+    try {
+      const rawText = await importFile.text();
+      const lines = rawText.replace(/\r\n/g, '\n').split('\n');
+      const firstH1 = lines.find((l) => /^#\s+/.test(l.trim()));
+      const baseName = importFile.name.replace(/\.(md|markdown|txt)$/i, '').trim();
+      const title = firstH1 ? firstH1.replace(/^#\s+/, '').trim() : baseName || 'Imported Note';
+      const safeHtml = sanitizeHtml(markdownToHtml(rawText)) || '<p></p>';
+      const now = Date.now();
+      const id = `doc-${randomId(6)}`;
+      const preview = rawText.replace(/[#>*`_\-\[\]]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 180) || title;
+
+      const importedDoc: DocRecord = {
+        id,
+        vaultId: getActiveVaultId(),
+        title,
+        roomId: `nw-doc-${randomId(8)}`,
+        epoch: 1,
+        epochKeyB64: generateEpochKeyB64(),
+        collaborators: [
+          {
+            handle: vault?.handle ?? 'Local Workspace',
+            fingerprint: vault?.fingerprint ?? 'LOCAL',
+            role: 'owner',
+            addedAt: now,
+          },
+        ],
+        createdAt: now,
+        updatedAt: now,
+        rawBytesEstimate: Math.max(64, safeHtml.length),
+        compactedBytesEstimate: Math.max(64, safeHtml.length),
+        updateCountSinceCompact: 0,
+        previewText: preview,
+      };
+      await db.docs.put(importedDoc);
+      setPendingSeedMap((prev) => ({ ...prev, [id]: safeHtml }));
+      setImportFile(null);
+      setShowImportModal(false);
+      setSelectedId(id);
+      setMobileShowList(false);
+      await loadDocs();
+      onNotify(`Imported "${title}" from Markdown.`, 'ok');
+    } catch {
+      onNotify('Could not read Markdown file.', 'err');
     } finally {
       setImportBusy(false);
     }
@@ -1284,7 +1472,7 @@ export const DocsModule: React.FC<DocsModuleProps> = ({
       {/* Document List Pane */}
       <section
         className={`${
-          mobileShowList || !activeDoc ? 'flex w-full' : 'hidden'
+          mobileShowList || !activeDoc ? 'nw-mobile-slide-back flex w-full' : 'hidden'
         } h-full shrink-0 flex-col border-r md:flex md:w-[var(--docs-list-w)]`}
         style={{
           ['--docs-list-w' as string]: `${listWidth}px`,
@@ -1336,7 +1524,7 @@ export const DocsModule: React.FC<DocsModuleProps> = ({
               mono
               value={joinRoomCode}
               onChange={(e) => setJoinRoomCode(e.target.value)}
-              placeholder="Paste document invite link…"
+              placeholder="Join room code…"
               className="h-[28px] flex-1 text-[11px]"
             />
             <Button
@@ -1372,6 +1560,34 @@ export const DocsModule: React.FC<DocsModuleProps> = ({
               Import
             </Button>
           </div>
+
+          <SegmentedControl
+            fullWidth
+            ariaLabel="Docs view mode"
+            value={viewMode}
+            onChange={setViewMode}
+            options={[
+              { value: 'editor', label: 'Docs' },
+              {
+                value: 'tasks',
+                label: (
+                  <span className="inline-flex items-center gap-1">
+                    <ListTodo className="h-3 w-3" strokeWidth={1.5} />
+                    Tasks
+                  </span>
+                ),
+              },
+              {
+                value: 'graph',
+                label: (
+                  <span className="inline-flex items-center gap-1">
+                    <Network className="h-3 w-3" strokeWidth={1.5} />
+                    Graph
+                  </span>
+                ),
+              },
+            ]}
+          />
         </div>
 
         <div className="flex-1 overflow-y-auto p-1.5 space-y-0.5">
@@ -1417,6 +1633,13 @@ export const DocsModule: React.FC<DocsModuleProps> = ({
                       className="flex min-w-0 items-center gap-1.5 truncate text-[12.5px] font-medium"
                       style={{ color: active ? 'var(--text-primary)' : 'var(--text-secondary)' }}
                     >
+                      {doc.lockMeta && (
+                        <Lock
+                          className="h-3 w-3 shrink-0"
+                          strokeWidth={1.5}
+                          style={{ color: 'var(--semantic-warn)' }}
+                        />
+                      )}
                       {doc.pinned && (
                         <Pin
                           className="h-3 w-3 shrink-0"
@@ -1469,7 +1692,9 @@ export const DocsModule: React.FC<DocsModuleProps> = ({
                     </span>
                   </div>
                   <p className="mt-0.5 flex items-center justify-between gap-2 text-[11px]" style={{ color: 'var(--text-faint)' }}>
-                    <span className="truncate">{doc.previewText}</span>
+                    <span className="truncate">
+                      {doc.lockMeta ? 'Passphrase-encrypted content' : doc.previewText}
+                    </span>
                     <span className="font-mono-tabular shrink-0 text-[10px]">
                       {formatRelativeTime(doc.updatedAt)}
                     </span>
@@ -1497,14 +1722,54 @@ export const DocsModule: React.FC<DocsModuleProps> = ({
         style={{ backgroundColor: 'transparent' }}
       />
 
-      {/* Editor Canvas */}
+      {/* Editor / Tasks / Knowledge Graph Canvas */}
       <section
         className={`${
-          mobileShowList && activeDoc ? 'hidden md:flex' : 'flex'
+          mobileShowList && activeDoc && viewMode === 'editor' ? 'hidden md:flex' : 'nw-mobile-slide-in flex'
         } min-w-0 flex-1 flex-col`}
         style={{ backgroundColor: 'var(--bg-canvas)' }}
       >
-        {!activeDoc || !session ? (
+        {viewMode === 'tasks' ? (
+          <div className="flex-1 overflow-y-auto">
+            <TasksPanel
+              docs={docs}
+              docHtmlMap={docHtmlMap}
+              onOpenDoc={(id) => {
+                setSelectedId(id);
+                setViewMode('editor');
+                setMobileShowList(false);
+              }}
+              onToggleTask={(docId, indexInDoc, nextChecked) => {
+                const html = docHtmlMap[docId];
+                if (!html) return;
+                const parsed = new DOMParser().parseFromString(html, 'text/html');
+                const items = parsed.querySelectorAll('li[data-type="taskItem"]');
+                const target = items[indexInDoc];
+                if (!target) return;
+                target.setAttribute('data-checked', nextChecked ? 'true' : 'false');
+                const nextHtml = sanitizeHtml(parsed.body.innerHTML);
+                saveDocHtmlIndexEntry(docId, nextHtml);
+                setDocHtmlMap((prev) => ({ ...prev, [docId]: nextHtml }));
+                if (activeDoc?.id === docId && editorBridgeRef.current) {
+                  editorBridgeRef.current.setHTML(nextHtml);
+                } else {
+                  setPendingSeedMap((prev) => ({ ...prev, [docId]: nextHtml }));
+                }
+                onNotify(nextChecked ? 'Task completed.' : 'Task reopened.', 'ok');
+              }}
+            />
+          </div>
+        ) : viewMode === 'graph' ? (
+          <KnowledgeGraphView
+            docs={docs}
+            docHtmlMap={docHtmlMap}
+            onOpenDoc={(id) => {
+              setSelectedId(id);
+              setViewMode('editor');
+              setMobileShowList(false);
+            }}
+          />
+        ) : !activeDoc || !session ? (
           <div className="flex h-full items-center justify-center">
             <EmptyState
               icon={<FilePlus2 className="h-4 w-4" strokeWidth={1.5} />}
@@ -1524,25 +1789,67 @@ export const DocsModule: React.FC<DocsModuleProps> = ({
               }
             />
           </div>
+        ) : activeDoc.lockMeta && !getUnlockedDocHtml(activeDoc.id) && unlockedVersion >= 0 ? (
+          <div className="flex h-full flex-col items-center justify-center p-6 text-center">
+            <div
+              className="w-full max-w-sm rounded-[8px] border p-6"
+              style={{ borderColor: 'var(--border-hairline)', backgroundColor: 'var(--bg-rail)' }}
+            >
+              <Lock className="mx-auto h-5 w-5" strokeWidth={1.5} style={{ color: 'var(--semantic-warn)' }} />
+              <h3 className="mt-3 text-[15px] font-semibold">{activeDoc.title || 'Locked Document'}</h3>
+              <p className="mt-1 text-xs" style={{ color: 'var(--text-muted)' }}>
+                This document is encrypted with a separate passphrase. Enter it to unlock in memory.
+              </p>
+              <form
+                className="mt-4 space-y-2.5"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (!activeDoc.lockMeta || lockBusy) return;
+                  setLockBusy(true);
+                  void unlockDocContent(activeDoc.id, activeDoc.lockMeta, unlockPassphrase)
+                    .then((html) => {
+                      setPendingSeedMap((prev) => ({ ...prev, [activeDoc.id]: html }));
+                      setUnlockPassphrase('');
+                      setUnlockedVersion((v) => v + 1);
+                      onNotify('Document unlocked in memory.', 'ok');
+                    })
+                    .catch(() => onNotify('Incorrect document passphrase.', 'err'))
+                    .finally(() => setLockBusy(false));
+                }}
+              >
+                <Input
+                  type="password"
+                  value={unlockPassphrase}
+                  onChange={(e) => setUnlockPassphrase(e.target.value)}
+                  placeholder="Enter passphrase…"
+                  autoFocus
+                />
+                <Button type="submit" variant="primary" size="sm" fullWidth disabled={lockBusy || !unlockPassphrase}>
+                  <Unlock className="h-3.5 w-3.5" strokeWidth={1.5} />
+                  {lockBusy ? 'Decrypting…' : 'Unlock Document'}
+                </Button>
+              </form>
+            </div>
+          </div>
         ) : (
           <>
             <div
-              className="flex flex-wrap items-center justify-between gap-3 border-b px-4 py-3 sm:px-6"
+              className="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2.5 sm:gap-3 sm:px-6 sm:py-3"
               style={{ borderColor: 'var(--border-hairline)' }}
             >
-              <div className="flex min-w-0 flex-1 items-center gap-2">
+              <div className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2">
                 <IconButton
-                  size="xs"
+                  size="sm"
                   onClick={() => setMobileShowList(true)}
                   aria-label="Back to document list"
-                  className="md:hidden"
+                  className="min-w-[44px] md:hidden"
                 >
                   <ArrowLeft className="h-4 w-4" strokeWidth={1.5} />
                 </IconButton>
                 <input
                   value={activeDoc.title}
                   onChange={(e) => void handleTitleChange(e.target.value)}
-                  className="min-w-0 flex-1 bg-transparent text-[18px] font-semibold tracking-[-0.02em] outline-none placeholder:text-[var(--text-faint)]"
+                  className="min-w-0 flex-1 bg-transparent text-[16px] font-semibold tracking-[-0.02em] outline-none placeholder:text-[var(--text-faint)] sm:text-[18px]"
                   placeholder="Untitled Document"
                 />
               </div>
@@ -1564,6 +1871,25 @@ export const DocsModule: React.FC<DocsModuleProps> = ({
                 </div>
                 <IconButton
                   size="xs"
+                  active={Boolean(activeDoc.lockMeta)}
+                  onClick={() => {
+                    if (activeDoc.lockMeta && getUnlockedDocHtml(activeDoc.id)) {
+                      clearUnlockedDoc(activeDoc.id);
+                      setUnlockedVersion((v) => v + 1);
+                      onNotify('Document re-locked.', 'neutral');
+                    } else {
+                      setLockPassphrase('');
+                      setShowLockModal(true);
+                    }
+                  }}
+                  title={activeDoc.lockMeta ? 'Re-lock document' : 'Lock document with passphrase'}
+                  aria-label={activeDoc.lockMeta ? 'Re-lock document' : 'Lock document'}
+                  style={activeDoc.lockMeta ? { color: 'var(--semantic-warn)' } : undefined}
+                >
+                  <Lock className="h-3.5 w-3.5" strokeWidth={1.5} />
+                </IconButton>
+                <IconButton
+                  size="xs"
                   active={Boolean(activeDoc.pinned)}
                   onClick={() => void handleTogglePin(activeDoc)}
                   title={activeDoc.pinned ? 'Unpin document' : 'Pin document'}
@@ -1580,6 +1906,16 @@ export const DocsModule: React.FC<DocsModuleProps> = ({
                 >
                   <Files className="h-3.5 w-3.5" strokeWidth={1.5} />
                 </IconButton>
+                {(activeDoc.snapshots?.length ?? 0) > 0 && (
+                  <IconButton
+                    size="xs"
+                    onClick={() => setShowDiffModal(true)}
+                    title="Compare saved snapshots (Diff)"
+                    aria-label="Compare versions"
+                  >
+                    <History className="h-3.5 w-3.5" strokeWidth={1.5} />
+                  </IconButton>
+                )}
                 <Button
                   variant="secondary"
                   size="xs"
@@ -1592,22 +1928,12 @@ export const DocsModule: React.FC<DocsModuleProps> = ({
                   variant="secondary"
                   size="xs"
                   onClick={() => {
-                    void (async () => {
-                      try {
-                        await copySensitiveText(
-                          createDocInvite(activeDoc),
-                          prefs.clipboardClearSeconds ?? 30,
-                          () => onNotify('Document invite cleared from the clipboard.', 'neutral')
-                        );
-                        onNotify('Encrypted invite link copied. Anyone with it can edit.', 'ok');
-                      } catch {
-                        onNotify('Could not copy the document invite. Try again.', 'err');
-                      }
-                    })();
+                    void navigator.clipboard.writeText(activeDoc.roomId);
+                    onNotify('Shareable room code copied.', 'ok');
                   }}
                 >
                   <Copy className="h-3 w-3" strokeWidth={1.5} />
-                  <span className="hidden sm:inline">Share invite</span>
+                  <span className="hidden sm:inline">Share room</span>
                 </Button>
               </div>
             </div>
@@ -1629,22 +1955,42 @@ export const DocsModule: React.FC<DocsModuleProps> = ({
               }
               editorBridgeRef={editorBridgeRef}
               onStatsChange={setEditorStats}
-              onContentPreview={(text) => void handlePreviewUpdate(text)}
+              onContentPreview={(text) => {
+                if (!activeDoc.lockMeta) void handlePreviewUpdate(text);
+              }}
+              onHtmlSnapshot={(html) => {
+                if (!activeDoc.lockMeta) {
+                  saveDocHtmlIndexEntry(activeDoc.id, html);
+                  setDocHtmlMap((prev) =>
+                    prev[activeDoc.id] === html ? prev : { ...prev, [activeDoc.id]: html }
+                  );
+                }
+              }}
+              onOpenInsertMedia={() => {
+                void safeDbQuery(
+                  () => db.driveNodes.filter((n) => n.type === 'file').toArray(),
+                  [],
+                  'docs.insertMedia'
+                ).then((rawFiles) => {
+                  const files = filterByVault(rawFiles);
+                  setMediaDriveFiles(files.sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 30));
+                  setShowInsertMediaModal(true);
+                });
+              }}
               onNotify={onNotify}
             />
           </>
         )}
       </section>
 
-      {/* Right CRDT Inspector */}
-      {prefs.inspectorOpen && activeDoc && (
-        <aside
-          className="hidden h-full w-[292px] shrink-0 overflow-y-auto border-l lg:block"
-          style={{
-            borderColor: 'var(--border-hairline)',
-            backgroundColor: 'var(--bg-rail)',
-          }}
-        >
+      {/* Right CRDT Inspector (Docked lg+ · Slide-over drawer <1024px) */}
+      <AdaptiveInspector
+        open={Boolean(prefs.inspectorOpen && activeDoc)}
+        onClose={() => onUpdatePrefs?.({ inspectorOpen: false })}
+        title={activeDoc ? `${activeDoc.title || 'Untitled'} · Inspector` : 'Document Inspector'}
+        widthClass="w-[292px]"
+      >
+        {activeDoc && (
           <div className="divide-y" style={{ borderColor: 'var(--border-hairline)' }}>
             {/* Live Document Outline */}
             <div className="p-4">
@@ -1766,7 +2112,19 @@ export const DocsModule: React.FC<DocsModuleProps> = ({
                 <p className="text-[12px] font-medium" style={{ color: 'var(--text-primary)' }}>
                   Version snapshots
                 </p>
-                <History className="h-3.5 w-3.5" strokeWidth={1.5} style={{ color: 'var(--text-faint)' }} />
+                <div className="flex items-center gap-1.5">
+                  {(activeDoc.snapshots?.length ?? 0) > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowDiffModal(true)}
+                      className="text-[11px] font-medium hover:underline"
+                      style={{ color: 'var(--accent)' }}
+                    >
+                      Compare Diff
+                    </button>
+                  )}
+                  <History className="h-3.5 w-3.5" strokeWidth={1.5} style={{ color: 'var(--text-faint)' }} />
+                </div>
               </div>
               <form
                 className="mt-2.5 flex items-center gap-1.5"
@@ -1909,7 +2267,7 @@ export const DocsModule: React.FC<DocsModuleProps> = ({
               <div className="mt-3 space-y-2">
                 {activeDoc.collaborators.map((c) => (
                   <div key={c.handle} className="flex items-center justify-between gap-2 text-xs">
-                    <span className="font-mono-tabular truncate" style={{ color: 'var(--text-secondary)' }}>
+                    <span className="font-mono-tabular min-w-0 flex-1 truncate" style={{ color: 'var(--text-secondary)' }}>
                       {c.handle}
                     </span>
                     {c.role === 'owner' ? (
@@ -1917,48 +2275,89 @@ export const DocsModule: React.FC<DocsModuleProps> = ({
                         owner
                       </span>
                     ) : (
-                      <button
-                        type="button"
-                        onClick={() => void handleRemoveAndRekey(c.handle)}
-                        title="Remove collaborator and rotate symmetric key"
-                        className="inline-flex items-center gap-1 text-[11px] font-medium hover:underline"
-                        style={{ color: 'var(--semantic-err)' }}
-                      >
-                        <UserMinus className="h-3 w-3" strokeWidth={1.5} />
-                        Re-key
-                      </button>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <select
+                          value={c.role}
+                          aria-label={`Role for ${c.handle}`}
+                          onChange={(e) =>
+                            void handleChangeCollaboratorRole(
+                              c.handle,
+                              e.target.value as 'editor' | 'commenter' | 'viewer'
+                            )
+                          }
+                          className="nw-input h-[24px] px-1.5 text-[10.5px]"
+                        >
+                          <option value="editor">Editor</option>
+                          <option value="commenter">Commenter</option>
+                          <option value="viewer">Viewer</option>
+                        </select>
+                        <button
+                          type="button"
+                          onClick={() => void handleRemoveAndRekey(c.handle)}
+                          title="Remove collaborator and rotate symmetric key"
+                          className="inline-flex items-center gap-1 text-[11px] font-medium hover:underline"
+                          style={{ color: 'var(--semantic-err)' }}
+                        >
+                          <UserMinus className="h-3 w-3" strokeWidth={1.5} />
+                        </button>
+                      </div>
                     )}
                   </div>
                 ))}
               </div>
 
               <form
-                className="mt-3.5 flex items-center gap-1.5"
+                className="mt-3.5 space-y-1.5"
                 onSubmit={(e) => {
                   e.preventDefault();
                   void handleAddCollaborator();
                 }}
               >
-                <Input
-                  mono
-                  value={newCollabHandle}
-                  onChange={(e) => setNewCollabHandle(e.target.value)}
-                  placeholder="@peer@domain"
-                  className="h-[30px] flex-1 text-[11px]"
-                />
-                <IconButton
-                  type="submit"
-                  variant="secondary"
-                  size="sm"
-                  aria-label="Add collaborator"
-                >
-                  <UserPlus className="h-3.5 w-3.5" strokeWidth={1.5} />
-                </IconButton>
+                <div className="flex items-center gap-1.5">
+                  <Input
+                    mono
+                    value={newCollabHandle}
+                    onChange={(e) => setNewCollabHandle(e.target.value)}
+                    placeholder="@peer@domain"
+                    className="h-[30px] flex-1 text-[11px]"
+                  />
+                  <select
+                    value={newCollabRole}
+                    aria-label="Collaborator role"
+                    onChange={(e) =>
+                      setNewCollabRole(e.target.value as 'editor' | 'commenter' | 'viewer')
+                    }
+                    className="nw-input h-[30px] px-1.5 text-[11px]"
+                  >
+                    <option value="editor">Editor</option>
+                    <option value="commenter">Commenter</option>
+                    <option value="viewer">Viewer</option>
+                  </select>
+                  <IconButton
+                    type="submit"
+                    variant="secondary"
+                    size="sm"
+                    aria-label="Add collaborator"
+                  >
+                    <UserPlus className="h-3.5 w-3.5" strokeWidth={1.5} />
+                  </IconButton>
+                </div>
               </form>
             </div>
+
+            <div className="p-4" style={{ borderColor: 'var(--border-hairline)' }}>
+              <CommentsPanel
+                resourceKind="doc"
+                resourceId={activeDoc.id}
+                resourceTitle={activeDoc.title || 'Untitled Document'}
+                actorHandle={vault?.handle ?? 'Local Workspace'}
+                actorFingerprint={vault?.fingerprint ?? 'LOCAL'}
+                onNotify={onNotify}
+              />
+            </div>
           </div>
-        </aside>
-      )}
+        )}
+      </AdaptiveInspector>
 
       {/* Export Encrypted .nwdoc.json Modal */}
       <ModalFrame
@@ -2010,36 +2409,57 @@ export const DocsModule: React.FC<DocsModuleProps> = ({
         )}
       </ModalFrame>
 
-      {/* Import Encrypted .nwdoc.json Modal */}
+      {/* Import Markdown or Encrypted .nwdoc.json Modal */}
       <ModalFrame
         open={showImportModal}
         onClose={() => setShowImportModal(false)}
-        ariaLabel="Import encrypted document"
+        ariaLabel="Import document"
         maxWidthClass="max-w-md"
       >
         <div className="p-5">
           <div className="flex items-center justify-between">
-            <h3 className="text-[13.5px] font-semibold">Import encrypted document</h3>
+            <h3 className="text-[13.5px] font-semibold">Import document</h3>
             <IconButton size="xs" onClick={() => setShowImportModal(false)} aria-label="Close">
               <X className="h-4 w-4" strokeWidth={1.5} />
             </IconButton>
           </div>
+          <div className="mt-3">
+            <SegmentedControl<'markdown' | 'encrypted'>
+              fullWidth
+              value={importKind}
+              onChange={(val) => {
+                setImportKind(val);
+                setImportFile(null);
+                setImportPassphrase('');
+              }}
+              options={[
+                { value: 'markdown', label: 'Markdown (.md / .txt)' },
+                { value: 'encrypted', label: 'Encrypted (.nwdoc.json)' },
+              ]}
+            />
+          </div>
           <div className="mt-4 space-y-3">
             <input
               type="file"
-              accept="application/json,.json"
+              accept={
+                importKind === 'markdown'
+                  ? '.md,.markdown,.txt,text/markdown,text/plain'
+                  : 'application/json,.json'
+              }
               onChange={(e) => setImportFile(e.target.files?.[0] ?? null)}
               className="nw-input block w-full cursor-pointer px-3 py-2 text-xs file:mr-3 file:border-0 file:bg-transparent file:text-xs file:font-medium"
             />
-            <Input
-              type="password"
-              value={importPassphrase}
-              onChange={(e) => setImportPassphrase(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && !importBusy) void handleImportEncryptedDoc();
-              }}
-              placeholder="Document passphrase"
-            />
+            {importKind === 'encrypted' && (
+              <Input
+                type="password"
+                value={importPassphrase}
+                onChange={(e) => setImportPassphrase(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !importBusy) void handleImportEncryptedDoc();
+                }}
+                placeholder="Document passphrase"
+              />
+            )}
           </div>
           <div className="mt-5 flex justify-end gap-2">
             <Button variant="ghost" size="sm" onClick={() => setShowImportModal(false)}>
@@ -2049,9 +2469,19 @@ export const DocsModule: React.FC<DocsModuleProps> = ({
               variant="primary"
               size="sm"
               disabled={importBusy}
-              onClick={() => void handleImportEncryptedDoc()}
+              onClick={() =>
+                void (importKind === 'markdown'
+                  ? handleImportMarkdownDoc()
+                  : handleImportEncryptedDoc())
+              }
             >
-              {importBusy ? 'Decrypting…' : 'Decrypt & Import'}
+              {importBusy
+                ? importKind === 'markdown'
+                  ? 'Importing…'
+                  : 'Decrypting…'
+                : importKind === 'markdown'
+                  ? 'Import Markdown'
+                  : 'Decrypt & Import'}
             </Button>
           </div>
         </div>
@@ -2100,6 +2530,171 @@ export const DocsModule: React.FC<DocsModuleProps> = ({
           </div>
         </div>
       </ModalFrame>
+
+      {/* Lock Document with Passphrase Modal */}
+      <ModalFrame
+        open={showLockModal && Boolean(activeDoc)}
+        onClose={() => setShowLockModal(false)}
+        ariaLabel="Lock document with passphrase"
+        maxWidthClass="max-w-sm"
+      >
+        {activeDoc && (
+          <div className="p-5">
+            <h3 className="text-[14px] font-semibold">Lock Document</h3>
+            <p className="mt-1 text-xs leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+              Encrypts <span className="font-medium">{activeDoc.title || 'this document'}</span> with AES-256-GCM (PBKDF2 600k iterations) and hides its preview from Search, Tasks, and Graph.
+            </p>
+            <Input
+              type="password"
+              value={lockPassphrase}
+              onChange={(e) => setLockPassphrase(e.target.value)}
+              placeholder="Choose passphrase (min 4 chars)…"
+              className="mt-3"
+              autoFocus
+            />
+            <div className="mt-4 flex justify-end gap-2">
+              <Button variant="ghost" size="sm" onClick={() => setShowLockModal(false)}>
+                Cancel
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
+                disabled={lockBusy || lockPassphrase.trim().length < 4}
+                onClick={() => {
+                  setLockBusy(true);
+                  const html = editorBridgeRef.current?.getHTML() ?? '';
+                  void lockDocContent(activeDoc.id, html, lockPassphrase)
+                    .then(async (lockMeta) => {
+                      await db.docs.update(activeDoc.id, {
+                        lockMeta,
+                        previewText: 'Passphrase-encrypted content',
+                      });
+                      saveDocHtmlIndexEntry(activeDoc.id, null);
+                      setDocHtmlMap((prev) => {
+                        const next = { ...prev };
+                        delete next[activeDoc.id];
+                        return next;
+                      });
+                      setShowLockModal(false);
+                      setLockPassphrase('');
+                      await loadDocs();
+                      onNotify('Document locked with passphrase.', 'ok');
+                    })
+                    .catch((err) => onNotify(err instanceof Error ? err.message : 'Failed to lock doc.', 'err'))
+                    .finally(() => setLockBusy(false));
+                }}
+              >
+                <Lock className="h-3.5 w-3.5" strokeWidth={1.5} />
+                {lockBusy ? 'Encrypting…' : 'Lock Document'}
+              </Button>
+            </div>
+          </div>
+        )}
+      </ModalFrame>
+
+      {/* Insert Drive Media / Voice Memo / GPS Snapshot Modal */}
+      <ModalFrame
+        open={showInsertMediaModal}
+        onClose={() => setShowInsertMediaModal(false)}
+        ariaLabel="Insert media or GPS snapshot"
+        maxWidthClass="max-w-md"
+      >
+        <div className="p-5">
+          <div className="flex items-center justify-between">
+            <h3 className="text-[14px] font-semibold">Insert Media or Location</h3>
+            <IconButton size="xs" onClick={() => setShowInsertMediaModal(false)} aria-label="Close">
+              <X className="h-3.5 w-3.5" strokeWidth={1.5} />
+            </IconButton>
+          </div>
+          <Button
+            variant="secondary"
+            size="sm"
+            fullWidth
+            className="mt-3"
+            onClick={() => {
+              if (!navigator.geolocation) {
+                onNotify('Geolocation API unavailable in this browser.', 'warn');
+                return;
+              }
+              navigator.geolocation.getCurrentPosition(
+                (pos) => {
+                  const lat = pos.coords.latitude.toFixed(5);
+                  const lng = pos.coords.longitude.toFixed(5);
+                  const cur = editorBridgeRef.current?.getHTML() ?? '';
+                  const card = `<blockquote><strong>GPS Snapshot</strong> — ${lat}, ${lng} (±${Math.round(pos.coords.accuracy)}m) · ${new Date().toLocaleString()}</blockquote>`;
+                  editorBridgeRef.current?.setHTML(`${cur}${card}`);
+                  setShowInsertMediaModal(false);
+                  onNotify('Inserted GPS snapshot card.', 'ok');
+                },
+                (err) => onNotify(err.message || 'Location permission denied.', 'warn')
+              );
+            }}
+          >
+            <MapPin className="h-3.5 w-3.5" strokeWidth={1.5} />
+            Insert Current GPS Location Card
+          </Button>
+          <p className="mt-4 text-[11px] font-medium" style={{ color: 'var(--text-faint)' }}>
+            Encrypted Drive Media &amp; Voice Memos
+          </p>
+          <div className="mt-1.5 max-h-56 space-y-1 overflow-y-auto">
+            {mediaDriveFiles.length === 0 ? (
+              <p className="py-6 text-center text-xs" style={{ color: 'var(--text-faint)' }}>
+                No files in Drive yet. Capture photos or voice memos in Capture first.
+              </p>
+            ) : (
+              mediaDriveFiles.map((f) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => {
+                    void (async () => {
+                      try {
+                        const cur = editorBridgeRef.current?.getHTML() ?? '';
+                        if (f.mimeType.startsWith('image/') && f.ivB64 && f.fileKeyB64) {
+                          const cipher = await readEncryptedBlob(f.id, f.storageBackend);
+                          if (cipher) {
+                            const plain = await decryptFileOffThread(cipher, f.ivB64, f.fileKeyB64, f.id, f.name);
+                            const blobUrl = URL.createObjectURL(new Blob([plain], { type: f.mimeType }));
+                            editorBridgeRef.current?.setHTML(`${cur}<p><img src="${blobUrl}" alt="${f.name}" style="max-width:100%;border-radius:6px;" /></p>`);
+                            setShowInsertMediaModal(false);
+                            onNotify(`Inserted image ${f.name}.`, 'ok');
+                            return;
+                          }
+                        }
+                        editorBridgeRef.current?.setHTML(`${cur}<blockquote><strong>Attachment:</strong> ${f.name} (${f.mimeType})</blockquote>`);
+                        setShowInsertMediaModal(false);
+                        onNotify(`Inserted reference to ${f.name}.`, 'ok');
+                      } catch {
+                        onNotify('Could not decrypt file for inline insert.', 'err');
+                      }
+                    })();
+                  }}
+                  className="flex w-full items-center justify-between gap-2 rounded-[6px] border px-3 py-2 text-left text-xs transition-colors hover:bg-[var(--bg-hover)]"
+                  style={{ borderColor: 'var(--border-hairline)' }}
+                >
+                  <span className="truncate font-medium" style={{ color: 'var(--text-primary)' }}>
+                    {f.name}
+                  </span>
+                  <span className="font-mono-tabular shrink-0 text-[10.5px]" style={{ color: 'var(--text-faint)' }}>
+                    {f.mimeType.split('/')[0]}
+                  </span>
+                </button>
+              ))
+            )}
+          </div>
+        </div>
+      </ModalFrame>
+
+      {activeDoc && (
+        <DocDiffModal
+          open={showDiffModal}
+          onClose={() => setShowDiffModal(false)}
+          docTitle={activeDoc.title}
+          currentHtml={editorBridgeRef.current?.getHTML() ?? docHtmlMap[activeDoc.id] ?? ''}
+          snapshots={activeDoc.snapshots ?? []}
+          onRestoreSnapshot={(snap) => void handleRestoreSnapshot(snap)}
+        />
+      )}
     </div>
   );
 };

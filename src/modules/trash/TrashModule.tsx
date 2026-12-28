@@ -1,10 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Columns3,
   FileText,
   HardDrive,
+  Image as ImageIcon,
   Inbox,
   RotateCcw,
   Search,
+  Table2,
   Trash2,
   Users,
   X,
@@ -19,6 +22,7 @@ import {
   SegmentedControl,
 } from '../../components/ui/primitives';
 import { db, formatBytes, formatRelativeTime } from '../../core/db';
+import { filterByVault } from '../../core/vaultScope';
 import { safeDbQuery, useMountedRef } from '../../core/safeAsync';
 import {
   daysRemainingInTrash,
@@ -41,7 +45,10 @@ const TYPE_META: Record<
   { label: string; icon: React.ComponentType<{ className?: string; strokeWidth?: number; style?: React.CSSProperties }> }
 > = {
   doc: { label: 'Doc', icon: FileText },
+  sheet: { label: 'Sheet', icon: Table2 },
+  board: { label: 'Board', icon: Columns3 },
   drive: { label: 'Drive', icon: HardDrive },
+  photo: { label: 'Photo', icon: ImageIcon },
   message: { label: 'Inbox', icon: Inbox },
   contact: { label: 'Contact', icon: Users },
 };
@@ -61,11 +68,12 @@ export const TrashModule: React.FC<TrashModuleProps> = ({
   const [busy, setBusy] = useState(false);
 
   const loadTrash = useCallback(async () => {
-    const all = await safeDbQuery(
+    const raw = await safeDbQuery(
       () => db.trash.orderBy('deletedAt').reverse().toArray(),
       [],
       'trash.load'
     );
+    const all = filterByVault(raw);
     if (!mountedRef.current) return;
     setItems(all);
     onTrashCountChangeRef.current(all.length);

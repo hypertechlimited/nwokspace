@@ -1,4 +1,60 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useRef } from 'react';
+
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+function useDialogFocusTrap(
+  open: boolean,
+  containerRef: React.RefObject<HTMLElement | null>,
+  onClose: () => void
+) {
+  useEffect(() => {
+    if (!open) return;
+    const prevFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const container = containerRef.current;
+
+    const focusTimer = window.setTimeout(() => {
+      if (!container) return;
+      const first = container.querySelector<HTMLElement>(FOCUSABLE_SELECTOR);
+      if (first) first.focus();
+      else container.focus();
+    }, 0);
+
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onClose();
+        return;
+      }
+      if (e.key === 'Tab' && container) {
+        const focusables = Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+          (el) => el.offsetParent !== null || el === document.activeElement
+        );
+        if (focusables.length === 0) {
+          e.preventDefault();
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (e.shiftKey && (document.activeElement === first || !container.contains(document.activeElement))) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.clearTimeout(focusTimer);
+      window.removeEventListener('keydown', onKey);
+      if (prevFocused && document.contains(prevFocused)) {
+        prevFocused.focus();
+      }
+    };
+  }, [open, containerRef, onClose]);
+}
 
 /* ============================================================================
  * Tactile Button System (6px radius + 1px inner sheen + subtle press)
@@ -63,7 +119,7 @@ export const IconButton: React.FC<IconButtonProps> = ({
 }) => (
   <button
     type={type}
-    className={`nw-btn nw-btn-${variant} ${ICON_BUTTON_SIZE_CLASSES[size]} ${className}`}
+    className={`nw-btn nw-icon-btn nw-btn-${variant} ${ICON_BUTTON_SIZE_CLASSES[size]} ${className}`}
     style={{
       ...(active
         ? {
@@ -155,7 +211,7 @@ export const SectionCard: React.FC<SectionCardProps> = ({
 }) => (
   <section className={`nw-card overflow-hidden ${className}`}>
     <div
-      className="flex flex-wrap items-start justify-between gap-3 border-b px-5 py-4"
+      className="flex flex-wrap items-start justify-between gap-3 border-b px-4 py-3.5 sm:px-5 sm:py-4"
       style={{ borderColor: 'var(--border-hairline)' }}
     >
       <div className="min-w-0">
@@ -190,7 +246,7 @@ export const SettingRow: React.FC<SettingRowProps> = ({
   className = '',
 }) => (
   <div
-    className={`flex flex-col gap-3 px-5 py-4 sm:flex-row sm:items-center sm:justify-between ${className}`}
+    className={`flex flex-col gap-3 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:px-5 sm:py-4 ${className}`}
     style={{ borderColor: 'var(--border-hairline)' }}
   >
     <div className="min-w-0 flex-1 pr-2">
@@ -235,7 +291,7 @@ export function SegmentedControl<T extends string | number>({
     <div
       role="group"
       aria-label={ariaLabel}
-      className={`nw-segmented ${fullWidth ? 'flex w-full' : ''} ${className}`}
+      className={`nw-segmented nw-scroll-x max-w-full ${fullWidth ? 'flex w-full' : ''} ${className}`}
     >
       {options.map((opt) => {
         const active = opt.value === value;
@@ -244,8 +300,9 @@ export function SegmentedControl<T extends string | number>({
             key={String(opt.value)}
             type="button"
             data-active={active ? 'true' : 'false'}
+            aria-pressed={active}
             onClick={() => onChange(opt.value)}
-            className={`nw-segmented-item ${fullWidth ? 'flex-1 text-center' : ''}`}
+            className={`nw-segmented-item shrink-0 ${fullWidth ? 'flex-1 text-center' : ''}`}
           >
             {opt.label}
           </button>
@@ -354,7 +411,7 @@ export const EmptyState: React.FC<{
 );
 
 /* ============================================================================
- * Frosted Modal Frame (10px radius, concentric inner rhythm)
+ * Frosted Modal Frame (Bottom sheet on <640px · Centered dialog on >=640px)
  * ============================================================================ */
 
 export const ModalFrame: React.FC<{
@@ -365,35 +422,158 @@ export const ModalFrame: React.FC<{
   children: React.ReactNode;
   alignTop?: boolean;
 }> = ({ open, onClose, ariaLabel, maxWidthClass = 'max-w-lg', children, alignTop = false }) => {
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
+  const panelRef = useRef<HTMLDivElement>(null);
+  useDialogFocusTrap(open, panelRef, onClose);
 
   if (!open) return null;
 
   return (
     <div
-      className={`nw-backdrop fixed inset-0 z-50 flex justify-center px-4 ${
-        alignTop ? 'items-start pt-[13vh]' : 'items-center'
+      className={`nw-backdrop fixed inset-0 z-50 flex justify-center sm:px-4 ${
+        alignTop ? 'items-start pt-4 px-3 sm:pt-[13vh]' : 'items-end sm:items-center'
       }`}
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
       <div
+        ref={panelRef}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
         aria-label={ariaLabel}
-        className={`nw-float nw-animate-float w-full ${maxWidthClass} overflow-hidden`}
+        className={`nw-float nw-modal-panel sm:nw-animate-float flex max-h-[90dvh] w-full flex-col overflow-hidden sm:max-h-[86dvh] ${maxWidthClass}`}
         style={{ color: 'var(--text-primary)' }}
       >
-        {children}
+        {!alignTop && (
+          <div className="flex justify-center pt-2 pb-0.5 sm:hidden" aria-hidden="true">
+            <span
+              className="h-1 w-9 rounded-full"
+              style={{ backgroundColor: 'var(--border-strong)' }}
+            />
+          </div>
+        )}
+        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">{children}</div>
       </div>
     </div>
   );
 };
+
+/* ============================================================================
+ * Compact Mobile Contextual Header (Back chevron + Title + Primary CTA)
+ * ============================================================================ */
+
+export const MobileDetailHeader: React.FC<{
+  onBack: () => void;
+  backLabel?: string;
+  title: string;
+  subtitle?: string;
+  rightAction?: React.ReactNode;
+  className?: string;
+}> = ({ onBack, backLabel = 'Back', title, subtitle, rightAction, className = '' }) => (
+  <div
+    className={`flex h-[44px] shrink-0 items-center justify-between gap-2 border-b px-2.5 md:hidden ${className}`}
+    style={{
+      borderColor: 'var(--border-hairline)',
+      backgroundColor: 'var(--bg-rail)',
+    }}
+  >
+    <div className="flex min-w-0 flex-1 items-center gap-1">
+      <button
+        type="button"
+        onClick={onBack}
+        aria-label={backLabel}
+        className="nw-btn nw-btn-ghost flex h-[40px] min-w-[44px] shrink-0 items-center gap-1 rounded-[6px] px-2 text-[12px] font-medium"
+        style={{ color: 'var(--text-secondary)' }}
+      >
+        <svg
+          viewBox="0 0 24 24"
+          className="h-4 w-4 shrink-0"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth={1.75}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          aria-hidden="true"
+        >
+          <path d="m15 18-6-6 6-6" />
+        </svg>
+        <span className="sr-only sm:not-sr-only">{backLabel}</span>
+      </button>
+      <div className="min-w-0 flex-1">
+        <p className="truncate text-[12.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+          {title}
+        </p>
+        {subtitle && (
+          <p className="font-mono-tabular truncate text-[10.5px]" style={{ color: 'var(--text-faint)' }}>
+            {subtitle}
+          </p>
+        )}
+      </div>
+    </div>
+    {rightAction && <div className="flex shrink-0 items-center gap-1">{rightAction}</div>}
+  </div>
+);
+
+/* ============================================================================
+ * Adaptive Inspector (Docked right pane >=1024px · Slide-over drawer <1024px)
+ * ============================================================================ */
+
+export const AdaptiveInspector: React.FC<{
+  open: boolean;
+  onClose: () => void;
+  title?: string;
+  widthClass?: string;
+  children: React.ReactNode;
+}> = ({ open, onClose, title = 'Details', widthClass = 'w-[292px]', children }) => {
+  const drawerRef = useRef<HTMLElement>(null);
+  useDialogFocusTrap(open, drawerRef, onClose);
+
+  if (!open) return null;
+
+  return (
+    <>
+      {/* Desktop persistent docked inspector */}
+      <aside
+        aria-label={title}
+        className={`hidden h-full shrink-0 overflow-y-auto border-l lg:block ${widthClass}`}
+        style={{
+          borderColor: 'var(--border-hairline)',
+          backgroundColor: 'var(--bg-rail)',
+        }}
+      >
+        {children}
+      </aside>
+
+      {/* Mobile & Tablet slide-over drawer */}
+      <div className="fixed inset-0 z-40 flex justify-end lg:hidden">
+        <div className="nw-backdrop fixed inset-0" onClick={onClose} />
+        <aside
+          ref={drawerRef}
+          tabIndex={-1}
+          role="dialog"
+          aria-modal="true"
+          aria-label={title}
+          className="nw-drawer-right nw-safe-top nw-safe-bottom relative z-50 flex h-full w-full max-w-[340px] flex-col overflow-hidden rounded-l-2xl border-l"
+          style={{
+            backgroundColor: 'var(--bg-rail)',
+            borderColor: 'var(--border-strong)',
+          }}
+        >
+          <div
+            className="flex h-[44px] shrink-0 items-center justify-between border-b px-3.5"
+            style={{ borderColor: 'var(--border-hairline)' }}
+          >
+            <span className="truncate text-[12.5px] font-semibold">{title}</span>
+            <IconButton size="xs" onClick={onClose} aria-label={`Close ${title}`}>
+              <span className="text-base leading-none">×</span>
+            </IconButton>
+          </div>
+          <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">{children}</div>
+        </aside>
+      </div>
+    </>
+  );
+};
+
+

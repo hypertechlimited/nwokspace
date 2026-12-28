@@ -1,0 +1,58 @@
+name: Verify Afno Workspace
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Frozen install
+        run: npm ci
+
+      - name: Typecheck app and tests
+        run: npm run typecheck && npm run typecheck:tests
+
+      - name: Run unit, security, parity, and recovery tests
+        run: npm test
+
+      - name: Build client and server bundles
+        run: npm run build && npm run build:server
+
+      - name: Validate self-host Compose configuration
+        run: docker compose --env-file self-host/.env.example -f self-host/docker-compose.yml config -q
+
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: Run Playwright E2E tests
+        run: npm run test:e2e
+
+      - name: Upload Playwright artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: |
+            playwright-report/
+            test-results/
+          retention-days: 7

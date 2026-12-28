@@ -295,7 +295,7 @@ export const DesignSystemSpecimen: React.FC<DesignSystemSpecimenProps> = ({
         <div className="grid grid-cols-1 gap-4 px-5 py-4 sm:grid-cols-2">
           <div className="space-y-3">
             <FieldLabel label="Identity handle" hint="local-first">
-              <Input mono defaultValue="@elena@nwokspace.local" readOnly />
+              <Input mono defaultValue="elena@afno.me" readOnly />
             </FieldLabel>
             <FieldLabel label="Encrypted note">
               <Textarea

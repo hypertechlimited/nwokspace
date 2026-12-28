@@ -34,6 +34,8 @@ import {
   type GeoSnapshot,
 } from '../../core/nativeApis';
 import { recordDiagnostic, safeDbQuery, useMountedRef } from '../../core/safeAsync';
+import { ingestPhotoFile } from '../../core/photosEngine';
+import { filterByVault } from '../../core/vaultScope';
 import type {
   CaptureTab,
   ClipboardEntryRecord,
@@ -275,14 +277,15 @@ export const CaptureModule: React.FC<CaptureModuleProps> = ({
     if (!capturedMedia) return;
     setSavingMedia(true);
     try {
-      const node = await saveBlobToEncryptedDrive(
+      const { node } = await ingestPhotoFile(
+        capturedMedia.blob,
         capturedMedia.name,
         capturedMedia.mimeType,
-        capturedMedia.blob
+        'capture'
       );
       if (openAsDoc) {
         const title = `${capturedMedia.kind === 'photo' ? 'Photo' : 'Video'} Note — ${new Date().toLocaleDateString()}`;
-        const html = `<h1>${escapeDocHtml(title)}</h1><p>Saved encrypted capture to Drive: <strong>${escapeDocHtml(node.name)}</strong> (${formatBytes(node.size)}).</p><p>Captured ${escapeDocHtml(new Date().toLocaleString())}.</p>`;
+        const html = `<h1>${escapeDocHtml(title)}</h1><p>Saved encrypted capture to Drive & Photos: <strong>${escapeDocHtml(node.name)}</strong> (${formatBytes(node.size)}).</p><p>Captured ${escapeDocHtml(new Date().toLocaleString())}.</p>`;
         const docId = await createDocWithSeed(
           title,
           `Drive attachment: ${node.name}`,
@@ -290,22 +293,15 @@ export const CaptureModule: React.FC<CaptureModuleProps> = ({
           vault?.handle,
           vault?.fingerprint
         );
-        onNotify(`Saved ${node.name} and created doc note.`, 'ok');
+        onNotify(`Saved ${node.name} to Photos, Drive & created doc note.`, 'ok');
         onOpenDoc(docId);
       } else {
-        onNotify(`Saved ${node.name} to encrypted Drive.`, 'ok');
+        onNotify(`Saved ${node.name} to encrypted Photos & Drive.`, 'ok');
         onOpenDriveNode(node.id, node.parentId);
       }
     } catch (err) {
       recordDiagnostic('camera.save', err);
-      onNotify(
-        err instanceof Error &&
-        (err.message.startsWith('Unlock or create a vault') ||
-          err.message.startsWith('Encrypted Drive currently supports'))
-          ? err.message
-          : 'Failed to save capture to Drive.',
-        'err'
-      );
+      onNotify('Failed to save capture to Drive & Photos.', 'err');
     } finally {
       if (mountedRef.current) setSavingMedia(false);
     }
@@ -531,14 +527,7 @@ export const CaptureModule: React.FC<CaptureModuleProps> = ({
       }
     } catch (err) {
       recordDiagnostic('voice.save', err);
-      onNotify(
-        err instanceof Error &&
-        (err.message.startsWith('Unlock or create a vault') ||
-          err.message.startsWith('Encrypted Drive currently supports'))
-          ? err.message
-          : 'Failed to save voice memo.',
-        'err'
-      );
+      onNotify('Failed to save voice memo.', 'err');
     } finally {
       if (mountedRef.current) setSavingVoice(false);
     }
@@ -648,14 +637,7 @@ export const CaptureModule: React.FC<CaptureModuleProps> = ({
       }
     } catch (err) {
       recordDiagnostic('geo.save', err);
-      onNotify(
-        err instanceof Error &&
-        (err.message.startsWith('Unlock or create a vault') ||
-          err.message.startsWith('Encrypted Drive currently supports'))
-          ? err.message
-          : 'Failed to save location snapshot card.',
-        'err'
-      );
+      onNotify('Failed to save location snapshot card.', 'err');
     }
   };
 
@@ -674,12 +656,13 @@ export const CaptureModule: React.FC<CaptureModuleProps> = ({
   const [wakeActive, setWakeActive] = useState(false);
 
   const loadClips = useCallback(async () => {
-    const rows = await safeDbQuery(
+    const rawRows = await safeDbQuery(
       () => db.clipboardHistory.orderBy('createdAt').reverse().toArray(),
       [],
       'clipboard.load'
     );
     if (!mountedRef.current) return;
+    const rows = filterByVault(rawRows);
     rows.sort((a, b) => {
       if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
       return b.createdAt - a.createdAt;
@@ -787,12 +770,18 @@ export const CaptureModule: React.FC<CaptureModuleProps> = ({
     return () => document.removeEventListener('visibilitychange', onVisibility);
   }, [wakeActive]);
 
-  // Guaranteed cleanup of media tracks, watchers, wake lock, and blob URLs
+  // Guaranteed per-resource cleanup when leaving each tab (decoupled so voiceStatus never tears down camera/GPS)
   useEffect(() => {
     if (activeTab !== 'camera') stopCamera();
-    if (activeTab !== 'voice' && voiceStatus !== 'idle') stopVoiceRecording();
+  }, [activeTab, stopCamera]);
+
+  useEffect(() => {
+    if (activeTab !== 'voice') stopVoiceRecording();
+  }, [activeTab, stopVoiceRecording]);
+
+  useEffect(() => {
     if (activeTab !== 'location') stopGeoWatch();
-  }, [activeTab, stopCamera, stopVoiceRecording, stopGeoWatch, voiceStatus]);
+  }, [activeTab, stopGeoWatch]);
 
   useEffect(() => {
     return () => {
@@ -825,7 +814,7 @@ export const CaptureModule: React.FC<CaptureModuleProps> = ({
 
   return (
     <div className="h-full overflow-y-auto">
-      <div className="mx-auto max-w-[960px] space-y-6 px-6 py-7">
+      <div className="mx-auto max-w-[960px] space-y-5 px-4 py-5 sm:space-y-6 sm:px-6 sm:py-7">
         {/* Header & Segmented Tabs */}
         <div className="flex flex-wrap items-end justify-between gap-4">
           <div>
@@ -977,7 +966,7 @@ export const CaptureModule: React.FC<CaptureModuleProps> = ({
                         onClick={() => void handleSaveCapturedMedia(false)}
                       >
                         <HardDrive className="h-3 w-3" strokeWidth={1.5} />
-                        Save to Drive
+                        Save to Photos & Drive
                       </Button>
                       <Button
                         variant="secondary"
@@ -1245,7 +1234,7 @@ export const CaptureModule: React.FC<CaptureModuleProps> = ({
                       value={geoLabel}
                       onChange={(e) => setGeoLabel(e.target.value)}
                       placeholder="Optional label (e.g. Site visit, Studio)"
-                      className="min-w-[200px] flex-1"
+                      className="min-w-0 w-full sm:min-w-[200px] sm:flex-1"
                     />
                     <Button
                       variant="secondary"
@@ -1318,7 +1307,7 @@ export const CaptureModule: React.FC<CaptureModuleProps> = ({
                         size="xs"
                         onClick={() => {
                           const ok = sendDesktopNotification(
-                            'nWokspace Alert Test',
+                            'Afno Workspace Alert Test',
                             'Local notifications are active.'
                           );
                           onNotify(ok ? 'Sent test notification.' : 'Blocked by browser.', ok ? 'ok' : 'warn');

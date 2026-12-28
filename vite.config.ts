@@ -2,11 +2,8 @@ import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import fs from 'fs';
 import path from 'path';
-import { fileURLToPath } from 'node:url';
 import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
-
-const projectRoot = path.dirname(fileURLToPath(import.meta.url));
 
 export default defineConfig(() => {
   const rawBase = process.env.VITE_BASE_PATH || '/';
@@ -22,14 +19,23 @@ export default defineConfig(() => {
         includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
         manifest: {
           id: base,
-          name: 'nWokspace',
-          short_name: 'nWokspace',
-          description: 'A local-first workspace with a self-custody identity vault, encrypted Inbox envelopes, collaborative Docs, and encrypted Drive files.',
-          theme_color: '#FFFFFF',
-          background_color: '#FFFFFF',
+          name: 'Afno Workspace',
+          short_name: 'Afno',
+          description: 'Local-first Afno Workspace with Afno Mail, Afno Docs, Afno Drive, Calendar, Contacts, and Vault for private offline work and encrypted sync.',
+          theme_color: '#08090A',
+          background_color: '#08090A',
           display: 'standalone',
           start_url: base,
           scope: base,
+          share_target: {
+            action: `${base}?share=1`,
+            method: 'GET',
+            params: {
+              title: 'title',
+              text: 'text',
+              url: 'url',
+            },
+          },
           icons: [
             {
               src: `${base}pwa-192x192.png`,
@@ -100,8 +106,8 @@ export default defineConfig(() => {
           if (error) {
             return;
           }
-          const distDir = path.resolve(projectRoot, 'dist');
-          const srcAssets = path.resolve(projectRoot, 'src/assets');
+          const distDir = path.resolve(__dirname, 'dist');
+          const srcAssets = path.resolve(__dirname, 'src/assets');
           const distAssets = path.resolve(distDir, 'src/assets');
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
@@ -117,7 +123,7 @@ export default defineConfig(() => {
     resolve: {
       dedupe: ['react', 'react-dom'],
       alias: {
-        '@': projectRoot,
+        '@': path.resolve(__dirname, '.'),
       },
     },
     server: {

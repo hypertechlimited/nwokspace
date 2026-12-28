@@ -1,38 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Copy, FilePlus2, NotebookPen, Trash2, X } from 'lucide-react';
+import { loadSecureDraft, removeSecureDraft, saveSecureDraft } from '../core/secureDrafts';
 import { Button, IconButton, Keycap, ModalFrame, Shortcut } from './ui/primitives';
 
-const DRAFT_KEY = 'nw-quick-capture-v1';
+const DRAFT_SCOPE = 'quick-capture';
 
 interface DraftState {
   title: string;
   body: string;
-}
-
-function loadDraft(): DraftState {
-  try {
-    const raw = window.localStorage.getItem(DRAFT_KEY);
-    if (!raw) return { title: '', body: '' };
-    const parsed = JSON.parse(raw) as Partial<DraftState>;
-    return {
-      title: typeof parsed.title === 'string' ? parsed.title : '',
-      body: typeof parsed.body === 'string' ? parsed.body : '',
-    };
-  } catch {
-    return { title: '', body: '' };
-  }
-}
-
-function saveDraft(draft: DraftState) {
-  try {
-    if (!draft.title && !draft.body) {
-      window.localStorage.removeItem(DRAFT_KEY);
-      return;
-    }
-    window.localStorage.setItem(DRAFT_KEY, JSON.stringify(draft));
-  } catch {
-    // Ignore storage quota errors
-  }
 }
 
 function escapeHtml(text: string): string {
@@ -86,17 +61,27 @@ export const QuickCaptureModal: React.FC<QuickCaptureModalProps> = ({
 
   useEffect(() => {
     if (!open) return;
-    const draft = loadDraft();
-    setTitle(draft.title);
-    setBody(draft.body);
+    let active = true;
+    void loadSecureDraft<DraftState>(DRAFT_SCOPE).then((draft) => {
+      if (!active) return;
+      setTitle(typeof draft?.title === 'string' ? draft.title : '');
+      setBody(typeof draft?.body === 'string' ? draft.body : '');
+    });
     setCopied(false);
     const id = window.setTimeout(() => textareaRef.current?.focus(), 20);
-    return () => window.clearTimeout(id);
+    return () => {
+      active = false;
+      window.clearTimeout(id);
+    };
   }, [open]);
 
   useEffect(() => {
     if (!open) return;
-    saveDraft({ title, body });
+    if (!title && !body) {
+      removeSecureDraft(DRAFT_SCOPE);
+      return;
+    }
+    void saveSecureDraft<DraftState>(DRAFT_SCOPE, { title, body });
   }, [open, title, body]);
 
   const stats = useMemo(() => {
@@ -122,7 +107,7 @@ export const QuickCaptureModal: React.FC<QuickCaptureModalProps> = ({
       await onSaveAsDoc(finalTitle, trimmedBody, html);
       setTitle('');
       setBody('');
-      saveDraft({ title: '', body: '' });
+      removeSecureDraft(DRAFT_SCOPE);
       onClose();
     } catch {
       onNotify('Could not save note as document.', 'err');
@@ -147,7 +132,7 @@ export const QuickCaptureModal: React.FC<QuickCaptureModalProps> = ({
   const handleClear = () => {
     setTitle('');
     setBody('');
-    saveDraft({ title: '', body: '' });
+    removeSecureDraft(DRAFT_SCOPE);
     textareaRef.current?.focus();
   };
 
@@ -183,7 +168,7 @@ export const QuickCaptureModal: React.FC<QuickCaptureModalProps> = ({
               Quick Capture
             </span>
             <span className="text-[11px]" style={{ color: 'var(--text-faint)' }}>
-              Draft saved locally
+              Encrypted in session
             </span>
           </div>
           <div className="flex items-center gap-2">
