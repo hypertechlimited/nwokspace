@@ -16,7 +16,7 @@ export const PWAInstallButton: React.FC<{ compact?: boolean }> = ({ compact = fa
         size="sm"
         fullWidth
         onClick={() => void install()}
-        title="Install nWokspace app"
+        title="Install Afno Workspace"
         className={compact ? 'px-0' : 'justify-start px-2.5'}
       >
         <Download className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
@@ -43,12 +43,12 @@ export const PWAInstallButton: React.FC<{ compact?: boolean }> = ({ compact = fa
         <ModalFrame
           open={showIOSGuide}
           onClose={() => setShowIOSGuide(false)}
-          ariaLabel="Install nWokspace on iOS"
+          ariaLabel="Install Afno Workspace on iOS"
           maxWidthClass="max-w-sm"
         >
           <div className="p-5">
             <div className="flex items-center justify-between">
-              <h3 className="text-[13.5px] font-semibold">Install nWokspace on iOS</h3>
+              <h3 className="text-[13.5px] font-semibold">Install Afno Workspace on iOS</h3>
               <IconButton
                 size="xs"
                 onClick={() => setShowIOSGuide(false)}
@@ -62,7 +62,7 @@ export const PWAInstallButton: React.FC<{ compact?: boolean }> = ({ compact = fa
               <br />
               2. Scroll down and select <strong style={{ color: 'var(--text-primary)' }}>Add to Home Screen</strong>.
               <br />
-              3. Launch nWokspace offline like a native app.
+              3. Launch Afno Workspace offline like a native app.
             </p>
             <Button
               variant="primary"

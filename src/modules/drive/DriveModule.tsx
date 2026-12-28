@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowLeft,
   Check,
   ChevronRight,
   Copy,
@@ -11,30 +12,47 @@ import {
   FolderPlus,
   HardDrive,
   LayoutGrid,
+  Link2,
   List,
   Pencil,
   Pin,
   Search,
   Send,
+  ShieldCheck,
   Trash2,
   Upload,
   X,
 } from 'lucide-react';
 import { randomId } from '../../core/crypto';
 import { db, formatBytes, formatRelativeTime } from '../../core/db';
+import {
+  createEncryptedShareLink,
+  decryptShareEnvelopeWithFragment,
+  type EncryptedShareEnvelope,
+} from '../../core/driveShareLink';
 import { classifyDrivePreview, type DrivePreviewKind } from '../../core/exportHelpers';
 import {
-  readDecryptedDriveFile,
-  renameEncryptedDriveFile,
-  saveBlobToEncryptedDrive,
-} from '../../core/nativeApis';
+  readEncryptedBlob,
+  writeEncryptedBlob,
+} from '../../core/opfsStorage';
 import { recordRecentItem } from '../../core/recentItems';
 import { safeDbQuery, useMountedRef } from '../../core/safeAsync';
+import {
+  createShareCapability,
+  isShareCurrentlyValid,
+  listSharesForResource,
+  revokeShareCapability,
+  type ShareTtlOption,
+} from '../../core/shareManager';
 import { moveDriveSubtreeToTrash, restoreTrashItem } from '../../core/trash';
+import { filterByVault, getActiveVaultId } from '../../core/vaultScope';
+import { decryptFileOffThread, encryptFileOffThread } from '../../core/workerClient';
 import type {
   ActiveTransfer,
   DriveNode,
   HarnessPrefs,
+  ShareCapabilityRecord,
+  ShareRole,
 } from '../../core/types';
 import {
   CHUNK_SIZE,
@@ -43,6 +61,7 @@ import {
 } from '../../transport/driveTransfer';
 import { ProgressArc, StatusMark } from '../../components/ui/marks';
 import {
+  AdaptiveInspector,
   Button,
   EmptyState,
   IconButton,
@@ -51,7 +70,18 @@ import {
   ModalFrame,
   SegmentedControl,
 } from '../../components/ui/primitives';
+import { DriveBatchBar } from './DriveBatchBar';
 import { MountedFoldersView } from './MountedFoldersView';
+
+interface DropFsEntry {
+  isFile: boolean;
+  isDirectory: boolean;
+  name: string;
+  file?: (cb: (f: File) => void, err?: (e: unknown) => void) => void;
+  createReader?: () => {
+    readEntries: (cb: (entries: DropFsEntry[]) => void, err?: (e: unknown) => void) => void;
+  };
+}
 
 interface DriveModuleProps {
   prefs: HarnessPrefs;
@@ -95,6 +125,12 @@ export const DriveModule: React.FC<DriveModuleProps> = ({
   const [moveTarget, setMoveTarget] = useState<DriveNode | null>(null);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [bulkMoveOpen, setBulkMoveOpen] = useState(false);
+  const [bulkDownloading, setBulkDownloading] = useState(false);
+  const [batchEncryptState, setBatchEncryptState] = useState<{
+    completed: number;
+    total: number;
+    currentName: string;
+  } | null>(null);
   const [draggingNodeId, setDraggingNodeId] = useState<string | null>(null);
   const [dropTargetFolderId, setDropTargetFolderId] = useState<string | 'root' | null>(null);
   const [previewState, setPreviewState] = useState<{
@@ -108,6 +144,18 @@ export const DriveModule: React.FC<DriveModuleProps> = ({
   const [driveRoomId, setDriveRoomId] = useState('nw-drive-share-local');
   const [connectedPeers, setConnectedPeers] = useState<string[]>([]);
   const [transfers, setTransfers] = useState<ActiveTransfer[]>([]);
+  const [shareState, setShareState] = useState<{
+    node: DriveNode;
+    envelope: EncryptedShareEnvelope | null;
+    loading: boolean;
+    error?: string;
+    verifyStatus: 'idle' | 'ok' | 'error';
+    verifyMessage?: string;
+    isMetadataOnly?: boolean;
+    role: ShareRole;
+    ttl: ShareTtlOption;
+    history: ShareCapabilityRecord[];
+  } | null>(null);
 
   const viewMode: 'list' | 'grid' = prefs.driveViewMode === 'grid' ? 'grid' : 'list';
   const dragDepthRef = useRef(0);
@@ -122,7 +170,7 @@ export const DriveModule: React.FC<DriveModuleProps> = ({
       [],
       'drive.loadNodes'
     );
-    if (mountedRef.current) setNodes(all);
+    if (mountedRef.current) setNodes(filterByVault(all));
   }, [mountedRef]);
 
   useEffect(() => {
@@ -199,36 +247,40 @@ export const DriveModule: React.FC<DriveModuleProps> = ({
             });
           },
           onReceiveComplete: async ({ meta, buffer, verified }) => {
-            if (!verified) {
-              onNotify(`Integrity check failed for "${meta.fileName}".`, 'err');
-              return;
-            }
-            try {
-              const node = await saveBlobToEncryptedDrive(
-                meta.fileName,
-                meta.mimeType,
-                new Blob([buffer], { type: meta.mimeType }),
-                currentFolderId
-              );
-              await db.driveNodes.update(node.id, { chunkCount: meta.chunkCount });
-              setTransfers((prev) =>
-                prev.map((t) =>
-                  t.id === meta.transferId
-                    ? { ...t, transferredBytes: meta.totalBytes, status: 'completed' }
-                    : t
-                )
-              );
-              await loadNodes();
-              onNotify(`Received & verified ${meta.fileName} (${formatBytes(meta.totalBytes)}).`, 'ok');
-            } catch (err) {
-              const message = err instanceof Error ? err.message : 'Could not save the received file.';
-              setTransfers((prev) =>
-                prev.map((t) =>
-                  t.id === meta.transferId ? { ...t, status: 'failed', error: message } : t
-                )
-              );
-              onNotify(message, 'err');
-            }
+            const nodeId = `file-${randomId(6)}`;
+            const enc = await encryptFileOffThread(buffer, nodeId, meta.fileName);
+            const backend = await writeEncryptedBlob(nodeId, enc.ciphertext);
+            const now = Date.now();
+            await db.driveNodes.put({
+              id: nodeId,
+              vaultId: getActiveVaultId(),
+              parentId: currentFolderId,
+              type: 'file',
+              name: meta.fileName,
+              mimeType: meta.mimeType,
+              size: meta.totalBytes,
+              sha256: enc.sha256,
+              ivB64: enc.ivB64,
+              fileKeyB64: enc.fileKeyB64,
+              storageBackend: backend,
+              chunkCount: meta.chunkCount,
+              createdAt: now,
+              updatedAt: now,
+            });
+            setTransfers((prev) =>
+              prev.map((t) =>
+                t.id === meta.transferId
+                  ? { ...t, transferredBytes: meta.totalBytes, status: 'completed' }
+                  : t
+              )
+            );
+            await loadNodes();
+            onNotify(
+              verified
+                ? `Received & verified ${meta.fileName} (${formatBytes(meta.totalBytes)}).`
+                : `Received ${meta.fileName} — SHA-256 mismatch warning.`,
+              verified ? 'ok' : 'warn'
+            );
           },
           onError: (msg) => onNotify(msg, 'err'),
         }
@@ -294,32 +346,137 @@ export const DriveModule: React.FC<DriveModuleProps> = ({
     return chain;
   }, [nodes, currentFolderId]);
 
-  const ingestFiles = async (fileList: FileList | null) => {
-    if (!fileList || fileList.length === 0) return;
-    for (const file of Array.from(fileList)) {
-      try {
-        const node = await saveBlobToEncryptedDrive(
-          file.name,
-          file.type || 'application/octet-stream',
-          file,
-          currentFolderId
-        );
-        await db.driveNodes.update(node.id, {
-          chunkCount: Math.max(1, Math.ceil(file.size / CHUNK_SIZE)),
-        });
-        onNotify(`Encrypted & stored ${file.name} (${node.storageBackend?.toUpperCase() ?? 'LOCAL'}).`, 'ok');
-      } catch (err) {
-        onNotify(
-          err instanceof Error &&
-          (err.message.startsWith('Unlock or create a vault') ||
-            err.message.startsWith('Encrypted Drive currently supports'))
-            ? err.message
-            : `Failed to encrypt ${file.name}.`,
-          'err'
-        );
+  const encryptBatchItems = async (
+    items: Array<{ file: File; parentId: string | null }>
+  ) => {
+    if (items.length === 0) return;
+    const vaultId = getActiveVaultId();
+    let encryptedCount = 0;
+    let failedCount = 0;
+    setBatchEncryptState({ completed: 0, total: items.length, currentName: items[0].file.name });
+    try {
+      for (let i = 0; i < items.length; i++) {
+        const { file, parentId } = items[i];
+        if (mountedRef.current) {
+          setBatchEncryptState({ completed: i, total: items.length, currentName: file.name });
+        }
+        try {
+          const buffer = await file.arrayBuffer();
+          const nodeId = `file-${randomId(6)}`;
+          const enc = await encryptFileOffThread(buffer, nodeId, file.name);
+          const backend = await writeEncryptedBlob(nodeId, enc.ciphertext);
+          const now = Date.now();
+          await db.driveNodes.put({
+            id: nodeId,
+            vaultId,
+            parentId,
+            type: 'file',
+            name: file.name,
+            mimeType: file.type || 'application/octet-stream',
+            size: file.size,
+            sha256: enc.sha256,
+            ivB64: enc.ivB64,
+            fileKeyB64: enc.fileKeyB64,
+            storageBackend: backend,
+            chunkCount: Math.max(1, Math.ceil(file.size / CHUNK_SIZE)),
+            createdAt: now,
+            updatedAt: now,
+          });
+          encryptedCount += 1;
+        } catch {
+          failedCount += 1;
+        }
       }
+    } finally {
+      if (mountedRef.current) setBatchEncryptState(null);
     }
     await loadNodes();
+    if (encryptedCount === 1 && failedCount === 0) {
+      onNotify(`Encrypted & stored ${items[0].file.name}.`, 'ok');
+    } else if (encryptedCount > 0) {
+      onNotify(
+        `Encrypted ${encryptedCount} file${encryptedCount === 1 ? '' : 's'} with AES-256-GCM${
+          failedCount > 0 ? ` (${failedCount} failed)` : ''
+        }.`,
+        failedCount > 0 ? 'warn' : 'ok'
+      );
+    } else {
+      onNotify('Failed to encrypt dropped files.', 'err');
+    }
+  };
+
+  const ingestFiles = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    await encryptBatchItems(Array.from(fileList).map((file) => ({ file, parentId: currentFolderId })));
+  };
+
+  const ingestDataTransfer = async (transfer: DataTransfer) => {
+    const items = Array.from(transfer.items ?? []);
+    const entries: DropFsEntry[] = [];
+    for (const item of items) {
+      const raw = typeof item.webkitGetAsEntry === 'function' ? item.webkitGetAsEntry() : null;
+      if (raw) entries.push(raw as unknown as DropFsEntry);
+    }
+
+    if (entries.length === 0 || !entries.some((e) => e.isDirectory)) {
+      await ingestFiles(transfer.files);
+      return;
+    }
+
+    const queue: Array<{ file: File; parentId: string | null }> = [];
+    const vaultId = getActiveVaultId();
+
+    const walkEntry = async (entry: DropFsEntry, parentId: string | null): Promise<void> => {
+      if (entry.isFile && entry.file) {
+        const file = await new Promise<File>((resolve, reject) => {
+          entry.file!(resolve, reject);
+        });
+        queue.push({ file, parentId });
+        return;
+      }
+      if (entry.isDirectory && entry.createReader) {
+        const now = Date.now();
+        const folderId = `folder-${randomId(6)}`;
+        await db.driveNodes.put({
+          id: folderId,
+          vaultId,
+          parentId,
+          type: 'folder',
+          name: entry.name || 'Imported Folder',
+          mimeType: 'inode/directory',
+          size: 0,
+          sha256: '',
+          createdAt: now,
+          updatedAt: now,
+        });
+        const reader = entry.createReader();
+        const readAll = async (): Promise<DropFsEntry[]> => {
+          const all: DropFsEntry[] = [];
+          while (true) {
+            const batch = await new Promise<DropFsEntry[]>((resolve, reject) => {
+              reader.readEntries(resolve, reject);
+            });
+            if (batch.length === 0) break;
+            all.push(...batch);
+          }
+          return all;
+        };
+        const children = await readAll();
+        for (const child of children) {
+          await walkEntry(child, folderId);
+        }
+      }
+    };
+
+    for (const entry of entries) {
+      await walkEntry(entry, currentFolderId);
+    }
+    if (queue.length > 0) {
+      await encryptBatchItems(queue);
+    } else {
+      await loadNodes();
+      onNotify('Created encrypted folder structure.', 'ok');
+    }
   };
 
   const handleCreateFolder = async () => {
@@ -328,6 +485,7 @@ export const DriveModule: React.FC<DriveModuleProps> = ({
     const now = Date.now();
     await db.driveNodes.put({
       id: `folder-${randomId(6)}`,
+      vaultId: getActiveVaultId(),
       parentId: currentFolderId,
       type: 'folder',
       name,
@@ -343,9 +501,20 @@ export const DriveModule: React.FC<DriveModuleProps> = ({
   };
 
   const handleDownload = async (node: DriveNode) => {
-    if (node.type !== 'file') return;
+    if (node.type !== 'file' || !node.ivB64 || !node.fileKeyB64) return;
     try {
-      const plaintext = await readDecryptedDriveFile(node);
+      const cipher = await readEncryptedBlob(node.id, node.storageBackend);
+      if (!cipher) {
+        onNotify('Encrypted blob missing from local storage.', 'err');
+        return;
+      }
+      const plaintext = await decryptFileOffThread(
+        cipher,
+        node.ivB64,
+        node.fileKeyB64,
+        node.id,
+        node.name
+      );
       const blob = new Blob([plaintext], { type: node.mimeType });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -360,14 +529,22 @@ export const DriveModule: React.FC<DriveModuleProps> = ({
   };
 
   const handleSendP2P = async (node: DriveNode) => {
-    if (node.type !== 'file') return;
+    if (node.type !== 'file' || !node.ivB64 || !node.fileKeyB64) return;
     if (!channelRef.current || connectedPeers.length === 0) {
       onNotify('No peers connected in this Drive room yet. Share the room code first.', 'warn');
       return;
     }
 
     try {
-      const plaintext = await readDecryptedDriveFile(node);
+      const cipher = await readEncryptedBlob(node.id, node.storageBackend);
+      if (!cipher) return;
+      const plaintext = await decryptFileOffThread(
+        cipher,
+        node.ivB64,
+        node.fileKeyB64,
+        node.id,
+        node.name
+      );
 
       const controller = new AbortController();
       const txId = `send-${Date.now()}`;
@@ -440,19 +617,11 @@ export const DriveModule: React.FC<DriveModuleProps> = ({
     if (!renameTarget) return;
     const trimmed = renameValue.trim();
     if (!trimmed) return;
-    try {
-      if (renameTarget.type === 'file') {
-        await renameEncryptedDriveFile(renameTarget, trimmed);
-      } else {
-        await db.driveNodes.update(renameTarget.id, { name: trimmed, updatedAt: Date.now() });
-      }
-      setRenameTarget(null);
-      setRenameValue('');
-      await loadNodes();
-      onNotify(`Renamed to "${trimmed}".`, 'ok');
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Could not rename this Drive item.', 'err');
-    }
+    await db.driveNodes.update(renameTarget.id, { name: trimmed, updatedAt: Date.now() });
+    setRenameTarget(null);
+    setRenameValue('');
+    await loadNodes();
+    onNotify(`Renamed to "${trimmed}".`, 'ok');
   };
 
   const isDescendant = (folderId: string | null, ancestorId: string): boolean => {
@@ -540,6 +709,46 @@ export const DriveModule: React.FC<DriveModuleProps> = ({
     onNotify(`Moved ${moved} item${moved === 1 ? '' : 's'} to ${destName}.`, 'ok');
   };
 
+  const handleBulkDownload = async () => {
+    const targets = nodes.filter(
+      (n) => selectedIds.has(n.id) && n.type === 'file' && n.ivB64 && n.fileKeyB64
+    );
+    if (targets.length === 0) return;
+    setBulkDownloading(true);
+    let okCount = 0;
+    try {
+      for (const node of targets) {
+        try {
+          const cipher = await readEncryptedBlob(node.id, node.storageBackend);
+          if (!cipher) continue;
+          const plaintext = await decryptFileOffThread(
+            cipher,
+            node.ivB64!,
+            node.fileKeyB64!,
+            node.id,
+            node.name
+          );
+          const blob = new Blob([plaintext], { type: node.mimeType });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = node.name;
+          a.click();
+          window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+          okCount += 1;
+        } catch {
+          // Continue remaining selected files
+        }
+      }
+      onNotify(
+        `Decrypted & downloaded ${okCount} of ${targets.length} file${targets.length === 1 ? '' : 's'}.`,
+        okCount === targets.length ? 'ok' : 'warn'
+      );
+    } finally {
+      if (mountedRef.current) setBulkDownloading(false);
+    }
+  };
+
   const handleBulkTrash = async () => {
     const targets = nodes.filter((n) => selectedIds.has(n.id));
     if (targets.length === 0) return;
@@ -555,7 +764,7 @@ export const DriveModule: React.FC<DriveModuleProps> = ({
   };
 
   const handlePreview = async (node: DriveNode) => {
-    if (node.type !== 'file') return;
+    if (node.type !== 'file' || !node.ivB64 || !node.fileKeyB64) return;
     const kind = classifyDrivePreview(node.mimeType, node.name);
     setPreviewState({ node, kind, loading: true });
     if (kind === 'unsupported') {
@@ -563,7 +772,23 @@ export const DriveModule: React.FC<DriveModuleProps> = ({
       return;
     }
     try {
-      const plaintext = await readDecryptedDriveFile(node);
+      const cipher = await readEncryptedBlob(node.id, node.storageBackend);
+      if (!cipher) {
+        setPreviewState({
+          node,
+          kind,
+          loading: false,
+          error: 'Encrypted blob missing from local storage.',
+        });
+        return;
+      }
+      const plaintext = await decryptFileOffThread(
+        cipher,
+        node.ivB64,
+        node.fileKeyB64,
+        node.id,
+        node.name
+      );
       if (kind === 'text') {
         const text = new TextDecoder().decode(plaintext.slice(0, 250_000));
         setPreviewState({ node, kind, loading: false, text });
@@ -581,6 +806,123 @@ export const DriveModule: React.FC<DriveModuleProps> = ({
         loading: false,
         error: 'Decryption failed — AAD verification rejected tampered data.',
       });
+    }
+  };
+
+  const handleCreateShareLink = async (
+    node: DriveNode,
+    role: ShareRole = 'view',
+    ttl: ShareTtlOption = '7d'
+  ) => {
+    if (node.type !== 'file' || !node.ivB64 || !node.fileKeyB64) return;
+    setShareState((prev) => ({
+      node,
+      envelope: null,
+      loading: true,
+      verifyStatus: 'idle',
+      role,
+      ttl,
+      history: prev?.node.id === node.id ? prev.history : [],
+    }));
+    try {
+      let bytesToShare: ArrayBuffer;
+      let isMetadataOnly = false;
+      if (node.size <= 250_000) {
+        const cipher = await readEncryptedBlob(node.id, node.storageBackend);
+        if (!cipher) throw new Error('Encrypted blob missing from local storage.');
+        bytesToShare = await decryptFileOffThread(
+          cipher,
+          node.ivB64,
+          node.fileKeyB64,
+          node.id,
+          node.name
+        );
+      } else {
+        isMetadataOnly = true;
+        const manifest = JSON.stringify({
+          name: node.name,
+          mimeType: node.mimeType,
+          size: node.size,
+          sha256: node.sha256,
+          note: 'File exceeds 250 KB inline link cap; transfer full binary via WebRTC P2P.',
+        });
+        bytesToShare = new TextEncoder().encode(manifest).buffer;
+      }
+      const envelope = await createEncryptedShareLink(
+        node.id,
+        node.name,
+        node.mimeType,
+        node.size,
+        bytesToShare,
+        prefs.defaultDomain || 'afno.me'
+      );
+      await createShareCapability({
+        resourceKind: 'drive',
+        resourceId: node.id,
+        resourceTitle: node.name,
+        role,
+        ttl,
+        url: envelope.url,
+        ivB64: envelope.ivB64,
+        ciphertextB64: envelope.ciphertextB64,
+        name: node.name,
+        mimeType: node.mimeType,
+        size: node.size,
+        byoServer: prefs.byoServer,
+      });
+      const history = await listSharesForResource(node.id);
+      setShareState({
+        node,
+        envelope,
+        loading: false,
+        verifyStatus: 'idle',
+        isMetadataOnly,
+        role,
+        ttl,
+        history,
+      });
+    } catch (err) {
+      const history = await listSharesForResource(node.id).catch(() => []);
+      setShareState({
+        node,
+        envelope: null,
+        loading: false,
+        error: err instanceof Error ? err.message : 'Failed to create encrypted share link.',
+        verifyStatus: 'idle',
+        role,
+        ttl,
+        history,
+      });
+    }
+  };
+
+  const handleVerifyShareDecrypt = async () => {
+    if (!shareState?.envelope) return;
+    try {
+      const plain = await decryptShareEnvelopeWithFragment(
+        shareState.envelope.ivB64,
+        shareState.envelope.ciphertextB64,
+        shareState.envelope.url
+      );
+      setShareState((prev) =>
+        prev
+          ? {
+              ...prev,
+              verifyStatus: 'ok',
+              verifyMessage: `Decrypted ${formatBytes(plain.byteLength)} locally using #fragment key.`,
+            }
+          : prev
+      );
+    } catch (err) {
+      setShareState((prev) =>
+        prev
+          ? {
+              ...prev,
+              verifyStatus: 'error',
+              verifyMessage: err instanceof Error ? err.message : 'Round-trip decryption failed.',
+            }
+          : prev
+      );
     }
   };
 
@@ -611,7 +953,7 @@ export const DriveModule: React.FC<DriveModuleProps> = ({
         }
         e.preventDefault();
         setDragOver(false);
-        void ingestFiles(e.dataTransfer.files);
+        void ingestDataTransfer(e.dataTransfer);
       }}
     >
       <input
@@ -660,10 +1002,27 @@ export const DriveModule: React.FC<DriveModuleProps> = ({
           <>
         {/* Toolbar */}
         <div
-          className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2.5"
+          className="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2.5 sm:px-4"
           style={{ borderColor: 'var(--border-hairline)' }}
         >
           <div className="flex min-w-0 items-center gap-1 text-[12.5px]">
+            {breadcrumbChain.length > 0 && (
+              <IconButton
+                size="sm"
+                className="min-w-[40px] md:hidden"
+                onClick={() => {
+                  const parentCrumb =
+                    breadcrumbChain.length > 1
+                      ? breadcrumbChain[breadcrumbChain.length - 2].id
+                      : null;
+                  setCurrentFolderId(parentCrumb);
+                }}
+                aria-label="Up one folder"
+                title="Up one folder"
+              >
+                <ArrowLeft className="h-4 w-4" strokeWidth={1.5} />
+              </IconButton>
+            )}
             <button
               type="button"
               onClick={() => setCurrentFolderId(null)}
@@ -719,8 +1078,8 @@ export const DriveModule: React.FC<DriveModuleProps> = ({
             ))}
           </div>
 
-          <div className="flex items-center gap-2">
-            <div className="relative">
+          <div className="flex w-full items-center justify-between gap-2 sm:w-auto sm:justify-end">
+            <div className="relative min-w-0 flex-1 sm:flex-initial">
               <Search
                 className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2"
                 strokeWidth={1.5}
@@ -730,7 +1089,7 @@ export const DriveModule: React.FC<DriveModuleProps> = ({
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder="Filter files…"
-                className="h-[30px] w-32 pl-8 text-xs sm:w-44"
+                className="h-[30px] w-full pl-8 text-xs sm:w-44"
               />
             </div>
 
@@ -770,49 +1129,56 @@ export const DriveModule: React.FC<DriveModuleProps> = ({
 
             <Button variant="secondary" size="sm" onClick={() => setShowNewFolder(true)}>
               <FolderPlus className="h-3.5 w-3.5" strokeWidth={1.5} />
-              Folder
+              <span className="hidden sm:inline">Folder</span>
             </Button>
             <Button variant="primary" size="sm" onClick={() => fileInputRef.current?.click()}>
               <Upload className="h-3.5 w-3.5" strokeWidth={1.5} />
-              Encrypt & Upload
+              <span className="sm:hidden">Upload</span>
+              <span className="hidden sm:inline">Encrypt &amp; Upload</span>
             </Button>
           </div>
         </div>
 
-        {/* Multi-Select Bulk Action Bar */}
-        {selectedIds.size > 0 && (
+        {/* Batch AES-256-GCM Encryption Queue Bar */}
+        {batchEncryptState && (
           <div
             className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2 text-xs"
-            style={{ borderColor: 'var(--border-hairline)', backgroundColor: 'var(--accent-subtle)' }}
+            style={{ borderColor: 'var(--border-hairline)', backgroundColor: 'var(--bg-rail)' }}
           >
-            <span className="font-medium" style={{ color: 'var(--text-primary)' }}>
-              {selectedIds.size} selected
-            </span>
-            <div className="flex flex-wrap items-center gap-1.5">
-              <Button variant="secondary" size="xs" onClick={() => void handleBulkPin()}>
-                <Pin className="h-3 w-3" strokeWidth={1.5} />
-                Pin
-              </Button>
-              <Button variant="secondary" size="xs" onClick={() => setBulkMoveOpen(true)}>
-                <FolderInput className="h-3 w-3" strokeWidth={1.5} />
-                Move
-              </Button>
-              <Button variant="danger" size="xs" onClick={() => void handleBulkTrash()}>
-                <Trash2 className="h-3 w-3" strokeWidth={1.5} />
-                Trash
-              </Button>
-              <Button variant="ghost" size="xs" onClick={() => setSelectedIds(new Set())}>
-                Clear
-              </Button>
+            <div className="flex min-w-0 items-center gap-2">
+              <ProgressArc
+                value={batchEncryptState.completed / Math.max(1, batchEncryptState.total)}
+                size={14}
+              />
+              <span className="truncate font-medium" style={{ color: 'var(--text-primary)' }}>
+                Encrypting {batchEncryptState.currentName}
+              </span>
             </div>
+            <span className="font-mono-tabular text-[11px]" style={{ color: 'var(--text-muted)' }}>
+              {batchEncryptState.completed + 1} / {batchEncryptState.total} files (AES-256-GCM)
+            </span>
           </div>
         )}
+
+        {/* Multi-Select Bulk Action Bar */}
+        <DriveBatchBar
+          selectedCount={selectedIds.size}
+          selectedFileCount={
+            nodes.filter((n) => selectedIds.has(n.id) && n.type === 'file').length
+          }
+          downloading={bulkDownloading}
+          onDownloadSelected={() => void handleBulkDownload()}
+          onPinSelected={() => void handleBulkPin()}
+          onMoveSelected={() => setBulkMoveOpen(true)}
+          onTrashSelected={() => void handleBulkTrash()}
+          onClearSelection={() => setSelectedIds(new Set())}
+        />
 
         {/* File List / Grid */}
         <div className="flex-1 overflow-y-auto">
           {viewMode === 'list' && (
             <div
-              className="grid grid-cols-[28px_minmax(0,1fr)_96px_110px_110px] items-center border-b px-4 py-2 text-[11px] font-medium"
+              className="grid grid-cols-[28px_minmax(0,1fr)_auto] items-center border-b px-3 py-2 text-[11px] font-medium sm:grid-cols-[28px_minmax(0,1fr)_96px_110px_110px] sm:px-4"
               style={{
                 borderColor: 'var(--border-hairline)',
                 backgroundColor: 'var(--bg-rail)',
@@ -841,9 +1207,10 @@ export const DriveModule: React.FC<DriveModuleProps> = ({
                 )}
               </button>
               <span>Name</span>
-              <span className="text-right">Size</span>
+              <span className="hidden text-right sm:block">Size</span>
               <span className="hidden text-right sm:block">Storage</span>
-              <span className="text-right">Modified</span>
+              <span className="hidden text-right sm:block">Modified</span>
+              <span className="text-right sm:hidden">Actions</span>
             </div>
           )}
 
@@ -932,8 +1299,8 @@ export const DriveModule: React.FC<DriveModuleProps> = ({
                             toggleSelectId(node.id);
                           }}
                           aria-label={`Select ${node.name}`}
-                          className={`flex h-4 w-4 items-center justify-center rounded-[4px] border transition-opacity ${
-                            checked ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
+                          className={`flex h-5 w-5 items-center justify-center rounded-[4px] border transition-opacity sm:h-4 sm:w-4 ${
+                            checked ? 'opacity-100' : 'opacity-70 sm:opacity-0 sm:group-hover:opacity-100'
                           }`}
                           style={{
                             borderColor: checked ? 'var(--accent)' : 'var(--border-strong)',
@@ -988,7 +1355,16 @@ export const DriveModule: React.FC<DriveModuleProps> = ({
                     setDraggingNodeId(null);
                     setDropTargetFolderId(null);
                   }}
-                  onClick={() => setSelectedNodeId(node.id)}
+                  onClick={() => {
+                    setSelectedNodeId(node.id);
+                    if (typeof window !== 'undefined' && window.innerWidth < 768) {
+                      if (node.type === 'folder') {
+                        setCurrentFolderId(node.id);
+                      } else {
+                        onUpdatePrefs?.({ inspectorOpen: true });
+                      }
+                    }
+                  }}
                   onDoubleClick={() => {
                     if (node.type === 'folder') {
                       setCurrentFolderId(node.id);
@@ -1004,7 +1380,7 @@ export const DriveModule: React.FC<DriveModuleProps> = ({
                       else void handlePreview(node);
                     }
                   }}
-                  className="group grid cursor-pointer grid-cols-[28px_minmax(0,1fr)_96px_110px_110px] items-center border-b px-4 text-[12.5px] transition-colors hover:bg-[var(--bg-hover)]"
+                  className="group grid cursor-pointer grid-cols-[28px_minmax(0,1fr)_auto] items-center border-b px-3 py-1.5 text-[12.5px] transition-colors hover:bg-[var(--bg-hover)] sm:grid-cols-[28px_minmax(0,1fr)_96px_110px_110px] sm:px-4 sm:py-0"
                   style={{
                     minHeight: 'var(--row-height)',
                     borderColor: isDropTarget ? 'var(--accent)' : 'var(--border-hairline)',
@@ -1022,8 +1398,8 @@ export const DriveModule: React.FC<DriveModuleProps> = ({
                       toggleSelectId(node.id);
                     }}
                     aria-label={`Select ${node.name}`}
-                    className={`flex h-4 w-4 items-center justify-center rounded-[4px] border transition-opacity ${
-                      checked ? 'opacity-100' : 'opacity-40 group-hover:opacity-100'
+                    className={`flex h-5 w-5 items-center justify-center rounded-[4px] border transition-opacity sm:h-4 sm:w-4 ${
+                      checked ? 'opacity-100' : 'opacity-65 sm:opacity-40 sm:group-hover:opacity-100'
                     }`}
                     style={{
                       borderColor: checked ? 'var(--accent)' : 'var(--border-strong)',
@@ -1033,32 +1409,54 @@ export const DriveModule: React.FC<DriveModuleProps> = ({
                   >
                     {checked && <Check className="h-2.5 w-2.5" strokeWidth={2.2} />}
                   </button>
-                  <span className="flex min-w-0 items-center gap-2.5">
+                  <div className="flex min-w-0 items-center gap-2.5">
                     {node.type === 'folder' ? (
                       <Folder className="h-4 w-4 shrink-0" strokeWidth={1.5} style={{ color: 'var(--accent)' }} />
                     ) : (
                       <File className="h-4 w-4 shrink-0" strokeWidth={1.5} style={{ color: 'var(--text-muted)' }} />
                     )}
-                    <span className="truncate font-medium" style={{ color: selected ? 'var(--text-primary)' : 'var(--text-secondary)' }}>
-                      {node.name}
-                    </span>
-                    {node.pinned && (
-                      <Pin className="h-3 w-3 shrink-0" strokeWidth={1.5} style={{ color: 'var(--accent)' }} />
-                    )}
-                    <span className="ml-auto hidden items-center gap-0.5 pr-2 group-hover:flex">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <span className="truncate font-medium" style={{ color: selected ? 'var(--text-primary)' : 'var(--text-secondary)' }}>
+                          {node.name}
+                        </span>
+                        {node.pinned && (
+                          <Pin className="h-3 w-3 shrink-0" strokeWidth={1.5} style={{ color: 'var(--accent)' }} />
+                        )}
+                      </div>
+                      <p className="font-mono-tabular mt-0.5 truncate text-[10.5px] sm:hidden" style={{ color: 'var(--text-faint)' }}>
+                        {node.type === 'folder' ? 'Folder' : formatBytes(node.size)} · {formatRelativeTime(node.updatedAt)}
+                      </p>
+                    </div>
+                    <span className="ml-auto hidden items-center gap-0.5 pr-2 sm:hidden sm:group-hover:flex">
                       {node.type === 'file' && (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void handlePreview(node);
-                          }}
-                          aria-label={`Preview ${node.name}`}
-                          className="rounded p-1 hover:bg-[var(--bg-active)]"
-                          style={{ color: 'var(--text-muted)' }}
-                        >
-                          <Eye className="h-3 w-3" strokeWidth={1.5} />
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handlePreview(node);
+                            }}
+                            aria-label={`Preview ${node.name}`}
+                            className="rounded p-1 hover:bg-[var(--bg-active)]"
+                            style={{ color: 'var(--text-muted)' }}
+                          >
+                            <Eye className="h-3 w-3" strokeWidth={1.5} />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleCreateShareLink(node);
+                            }}
+                            aria-label={`Encrypt and share ${node.name}`}
+                            title="Create #key encrypted share link"
+                            className="rounded p-1 hover:bg-[var(--bg-active)]"
+                            style={{ color: 'var(--text-muted)' }}
+                          >
+                            <Link2 className="h-3 w-3" strokeWidth={1.5} />
+                          </button>
+                        </>
                       )}
                       <button
                         type="button"
@@ -1073,14 +1471,30 @@ export const DriveModule: React.FC<DriveModuleProps> = ({
                         <Pin className="h-3 w-3" strokeWidth={1.5} />
                       </button>
                     </span>
+                  </div>
+                  <span className="flex items-center justify-end gap-1 sm:hidden">
+                    {node.type === 'file' ? (
+                      <IconButton
+                        size="xs"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handlePreview(node);
+                        }}
+                        aria-label={`Preview ${node.name}`}
+                      >
+                        <Eye className="h-3.5 w-3.5" strokeWidth={1.5} />
+                      </IconButton>
+                    ) : (
+                      <ChevronRight className="h-4 w-4" strokeWidth={1.5} style={{ color: 'var(--text-faint)' }} />
+                    )}
                   </span>
-                  <span className="font-mono-tabular text-right text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                  <span className="font-mono-tabular hidden text-right text-[11px] sm:block" style={{ color: 'var(--text-muted)' }}>
                     {node.type === 'folder' ? '—' : formatBytes(node.size)}
                   </span>
                   <span className="font-mono-tabular hidden text-right text-[11px] sm:block" style={{ color: 'var(--text-faint)' }}>
                     {node.type === 'folder' ? '—' : (node.storageBackend ?? 'idb').toUpperCase()}
                   </span>
-                  <span className="font-mono-tabular text-right text-[11px]" style={{ color: 'var(--text-faint)' }}>
+                  <span className="font-mono-tabular hidden text-right text-[11px] sm:block" style={{ color: 'var(--text-faint)' }}>
                     {formatRelativeTime(node.updatedAt)}
                   </span>
                 </div>
@@ -1135,8 +1549,13 @@ export const DriveModule: React.FC<DriveModuleProps> = ({
             className="nw-backdrop pointer-events-none fixed inset-0 z-40 flex items-center justify-center border border-dashed"
             style={{ borderColor: 'var(--accent)' }}
           >
-            <div className="nw-float px-6 py-4 text-[13px] font-medium">
-              Drop to encrypt & save to nWokspace Drive
+            <div className="nw-float space-y-1 px-6 py-4 text-center">
+              <p className="text-[13px] font-medium">
+                Drop files or folders to batch-encrypt into Afno Drive
+              </p>
+              <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                Encrypted locally with AES-256-GCM before saving to OPFS / IndexedDB
+              </p>
             </div>
           </div>
         )}
@@ -1144,16 +1563,14 @@ export const DriveModule: React.FC<DriveModuleProps> = ({
         )}
       </section>
 
-      {/* Right Drive Inspector & P2P Transfer Room */}
-      {driveMode === 'encrypted' && prefs.inspectorOpen && (
-        <aside
-          className="hidden h-full w-[292px] shrink-0 overflow-y-auto border-l lg:block"
-          style={{
-            borderColor: 'var(--border-hairline)',
-            backgroundColor: 'var(--bg-rail)',
-          }}
-        >
-          <div className="divide-y" style={{ borderColor: 'var(--border-hairline)' }}>
+      {/* Right Drive Inspector & P2P Transfer Room (Docked lg+ · Slide-over drawer <1024px) */}
+      <AdaptiveInspector
+        open={driveMode === 'encrypted' && Boolean(prefs.inspectorOpen)}
+        onClose={() => onUpdatePrefs?.({ inspectorOpen: false })}
+        title={selectedNode ? selectedNode.name : 'Drive & P2P'}
+        widthClass="w-[292px]"
+      >
+        <div className="divide-y" style={{ borderColor: 'var(--border-hairline)' }}>
             <div className="p-4">
               <p className="text-[12px] font-medium" style={{ color: 'var(--text-primary)' }}>
                 P2P transfer room
@@ -1252,6 +1669,15 @@ export const DriveModule: React.FC<DriveModuleProps> = ({
                         <Send className="h-3.5 w-3.5" strokeWidth={1.5} />
                         Send via P2P
                       </Button>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        fullWidth
+                        onClick={() => void handleCreateShareLink(selectedNode)}
+                      >
+                        <Link2 className="h-3.5 w-3.5" strokeWidth={1.5} />
+                        Encrypt &amp; Share (#key)
+                      </Button>
                     </>
                   )}
                   <div className="grid grid-cols-2 gap-1.5">
@@ -1297,8 +1723,7 @@ export const DriveModule: React.FC<DriveModuleProps> = ({
               </div>
             )}
           </div>
-        </aside>
-      )}
+      </AdaptiveInspector>
 
       {/* New Folder Modal */}
       <ModalFrame
@@ -1563,6 +1988,186 @@ export const DriveModule: React.FC<DriveModuleProps> = ({
                   }
                 />
               )}
+            </div>
+          </div>
+        )}
+      </ModalFrame>
+
+      {/* Zero-Knowledge #fragment Share Link Modal */}
+      <ModalFrame
+        open={Boolean(shareState)}
+        onClose={() => setShareState(null)}
+        ariaLabel="Encrypted share link"
+        maxWidthClass="max-w-lg"
+      >
+        {shareState && (
+          <div className="p-5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Link2 className="h-4 w-4" strokeWidth={1.5} style={{ color: 'var(--accent)' }} />
+                <h3 className="text-[13.5px] font-semibold">Encrypt &amp; Share (#key)</h3>
+              </div>
+              <IconButton size="xs" onClick={() => setShareState(null)} aria-label="Close">
+                <X className="h-4 w-4" strokeWidth={1.5} />
+              </IconButton>
+            </div>
+            <p className="mt-1.5 text-xs leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+              The AES-256-GCM key lives strictly in the URL <code className="font-mono-tabular">#fragment</code>,
+              so servers and HTTP logs never see the decryption key.
+            </p>
+
+            {shareState.loading ? (
+              <div className="flex items-center gap-2 py-8 text-xs" style={{ color: 'var(--text-faint)' }}>
+                <StatusMark variant="syncing" size={14} />
+                Encrypting fresh share envelope…
+              </div>
+            ) : shareState.error ? (
+              <p className="mt-4 text-xs" style={{ color: 'var(--semantic-err)' }}>
+                {shareState.error}
+              </p>
+            ) : shareState.envelope ? (
+              <div className="mt-4 space-y-3">
+                <div className="grid grid-cols-2 gap-2.5">
+                  <label className="text-[11px]" style={{ color: 'var(--text-faint)' }}>
+                    Permission
+                    <select
+                      value={shareState.role}
+                      onChange={(e) =>
+                        void handleCreateShareLink(
+                          shareState.node,
+                          e.target.value as ShareRole,
+                          shareState.ttl
+                        )
+                      }
+                      className="nw-input mt-1 h-[32px] w-full px-2 text-xs"
+                    >
+                      <option value="view">Viewer (read-only)</option>
+                      <option value="comment">Commenter</option>
+                      <option value="edit">Editor</option>
+                    </select>
+                  </label>
+                  <label className="text-[11px]" style={{ color: 'var(--text-faint)' }}>
+                    Expiration
+                    <select
+                      value={shareState.ttl}
+                      onChange={(e) =>
+                        void handleCreateShareLink(
+                          shareState.node,
+                          shareState.role,
+                          e.target.value as ShareTtlOption
+                        )
+                      }
+                      className="nw-input mt-1 h-[32px] w-full px-2 text-xs"
+                    >
+                      <option value="1h">1 hour</option>
+                      <option value="24h">24 hours</option>
+                      <option value="7d">7 days</option>
+                      <option value="none">No expiration</option>
+                    </select>
+                  </label>
+                </div>
+
+                <div>
+                  <p className="text-[11px]" style={{ color: 'var(--text-faint)' }}>
+                    {shareState.node.name} · {formatBytes(shareState.node.size)}
+                    {shareState.isMetadataOnly ? ' · manifest envelope (>250 KB)' : ' · full ciphertext'}
+                  </p>
+                  <div className="mt-1.5 flex items-center gap-1.5">
+                    <Input
+                      mono
+                      readOnly
+                      value={shareState.envelope.url}
+                      className="h-[32px] flex-1 text-[11px]"
+                    />
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      onClick={() => {
+                        if (!shareState.envelope) return;
+                        void navigator.clipboard.writeText(shareState.envelope.url);
+                        onNotify('Zero-knowledge #key share link copied.', 'ok');
+                      }}
+                    >
+                      <Copy className="h-3.5 w-3.5" strokeWidth={1.5} />
+                      Copy
+                    </Button>
+                  </div>
+                </div>
+
+                <div
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-[6px] border px-3 py-2.5 text-xs"
+                  style={{ borderColor: 'var(--border-hairline)', backgroundColor: 'var(--bg-rail)' }}
+                >
+                  <span className="font-mono-tabular text-[11px]" style={{ color: 'var(--text-faint)' }}>
+                    IV: {shareState.envelope.ivB64.slice(0, 14)}… · Cipher: {formatBytes(shareState.envelope.ciphertextB64.length)} b64
+                  </span>
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    onClick={() => void handleVerifyShareDecrypt()}
+                  >
+                    <ShieldCheck className="h-3 w-3" strokeWidth={1.5} />
+                    Verify Decrypt
+                  </Button>
+                </div>
+
+                {shareState.verifyStatus === 'ok' && (
+                  <p className="text-[11.5px]" style={{ color: 'var(--semantic-ok)' }}>
+                    {shareState.verifyMessage}
+                  </p>
+                )}
+                {shareState.verifyStatus === 'error' && (
+                  <p className="text-[11.5px]" style={{ color: 'var(--semantic-err)' }}>
+                    {shareState.verifyMessage}
+                  </p>
+                )}
+
+                {shareState.history.length > 0 && (
+                  <div className="space-y-1.5 border-t pt-3" style={{ borderColor: 'var(--border-hairline)' }}>
+                    <p className="text-[11px] font-medium" style={{ color: 'var(--text-faint)' }}>
+                      Issued share capabilities ({shareState.history.length})
+                    </p>
+                    <div className="max-h-32 divide-y overflow-y-auto rounded-[6px] border" style={{ borderColor: 'var(--border-hairline)' }}>
+                      {shareState.history.map((item) => {
+                        const valid = isShareCurrentlyValid(item);
+                        return (
+                          <div
+                            key={item.id}
+                            className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-[11px]"
+                            style={{ borderColor: 'var(--border-hairline)' }}
+                          >
+                            <span className="font-mono-tabular truncate" style={{ color: valid ? 'var(--text-secondary)' : 'var(--text-faint)' }}>
+                              {item.role} · {item.revoked ? 'revoked' : item.expiresAt ? `exp ${formatRelativeTime(item.expiresAt)}` : 'no expiry'}
+                            </span>
+                            {!item.revoked && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  void revokeShareCapability(item.id, prefs.byoServer).then(async () => {
+                                    const updated = await listSharesForResource(shareState.node.id);
+                                    setShareState((prev) => (prev ? { ...prev, history: updated } : prev));
+                                    onNotify('Revoked share link.', 'neutral');
+                                  });
+                                }}
+                                className="font-medium hover:underline"
+                                style={{ color: 'var(--semantic-err)' }}
+                              >
+                                Revoke
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+            ) : null}
+
+            <div className="mt-5 flex justify-end">
+              <Button variant="ghost" size="sm" onClick={() => setShareState(null)}>
+                Close
+              </Button>
             </div>
           </div>
         )}

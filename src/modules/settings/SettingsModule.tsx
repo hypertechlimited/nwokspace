@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Copy, Download, Server } from 'lucide-react';
+import { ExternalBridgeGuide } from '../../components/ExternalBridgeGuide';
 import { StatusMark } from '../../components/ui/marks';
 import {
   Button,
@@ -16,9 +17,18 @@ import {
   validateServerUrl,
 } from '../../core/byoServer';
 import {
+  generateCloudflareD1Schema,
+  generateCloudflareWorker,
+  generatePortableHtmlBackup,
+  generateWranglerToml,
+} from '../../core/edgeBlueprint';
+import {
   downloadTextFile,
   generateCaddyfile,
   generateDockerCompose,
+  generateDockerfile,
+  generateSelfHostEnvExample,
+  generateSetupScript,
 } from '../../core/selfHost';
 import type {
   AccentPreset,
@@ -33,6 +43,7 @@ import { HealthCheckTab } from './HealthCheckTab';
 
 interface SettingsModuleProps {
   prefs: HarnessPrefs;
+  vaultHandle?: string;
   onUpdatePrefs: (patch: Partial<HarnessPrefs>) => void;
   onBreadcrumbChange: (label: string) => void;
   onNotify: (msg: string, tone?: 'neutral' | 'ok' | 'warn' | 'err') => void;
@@ -48,6 +59,7 @@ const ACCENTS: { id: AccentPreset; label: string; swatch: string }[] = [
 
 export const SettingsModule: React.FC<SettingsModuleProps> = ({
   prefs,
+  vaultHandle,
   onUpdatePrefs,
   onBreadcrumbChange,
   onNotify,
@@ -93,7 +105,7 @@ export const SettingsModule: React.FC<SettingsModuleProps> = ({
         },
       });
       setByoStatus({ ok: true, text: check.warning ?? 'Saved BYO Server configuration locally.' });
-      onNotify('Saved encrypted server settings.', 'ok');
+      onNotify('Saved custom zero-knowledge server settings.', 'ok');
       return;
     }
     onUpdatePrefs({
@@ -196,7 +208,7 @@ export const SettingsModule: React.FC<SettingsModuleProps> = ({
             onThemeChange={(theme) => onUpdatePrefs({ theme })}
           />
         ) : activeTab === 'health' ? (
-          <HealthCheckTab onNotify={onNotify} />
+          <HealthCheckTab prefs={prefs} onNotify={onNotify} />
         ) : (
           <div className="space-y-6 nw-animate-in">
             {/* Appearance */}
@@ -321,19 +333,34 @@ export const SettingsModule: React.FC<SettingsModuleProps> = ({
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5">
-                <label className="flex items-center gap-2 text-xs">
-                  <span style={{ color: 'var(--text-secondary)' }}>Auto-lock idle timeout</span>
-                  <select
-                    value={prefs.autoLockMinutes}
-                    onChange={(e) => onUpdatePrefs({ autoLockMinutes: Number(e.target.value) })}
-                    className="nw-input h-[30px] px-2.5 text-xs"
-                  >
-                    <option value={5}>5 min</option>
-                    <option value={15}>15 min</option>
-                    <option value={30}>30 min</option>
-                    <option value={0}>Disabled</option>
-                  </select>
-                </label>
+                <div className="flex flex-wrap items-center gap-4">
+                  <label className="flex items-center gap-2 text-xs">
+                    <span style={{ color: 'var(--text-secondary)' }}>Idle lock</span>
+                    <select
+                      value={prefs.autoLockMinutes}
+                      onChange={(e) => onUpdatePrefs({ autoLockMinutes: Number(e.target.value) })}
+                      className="nw-input h-[30px] px-2.5 text-xs"
+                    >
+                      <option value={5}>5 min</option>
+                      <option value={15}>15 min</option>
+                      <option value={30}>30 min</option>
+                      <option value={0}>Off</option>
+                    </select>
+                  </label>
+                  <label className="flex items-center gap-2 text-xs">
+                    <span style={{ color: 'var(--text-secondary)' }}>Lock when hidden</span>
+                    <select
+                      value={prefs.lockOnHiddenSeconds ?? 300}
+                      onChange={(e) => onUpdatePrefs({ lockOnHiddenSeconds: Number(e.target.value) })}
+                      className="nw-input h-[30px] px-2.5 text-xs"
+                    >
+                      <option value={1}>Immediately</option>
+                      <option value={60}>1 min</option>
+                      <option value={300}>5 min</option>
+                      <option value={0}>Off</option>
+                    </select>
+                  </label>
+                </div>
 
                 <Button variant="primary" size="sm" onClick={handleSaveNetwork}>
                   Save Transport Settings
@@ -341,10 +368,10 @@ export const SettingsModule: React.FC<SettingsModuleProps> = ({
               </div>
             </SectionCard>
 
-            {/* Optional encrypted BYO Server API */}
+            {/* Optional Custom Server API */}
             <SectionCard
               title="Custom Server API"
-              description="Optional HTTPS endpoint for encrypted blind-dropbox messages and encrypted workspace backups. It still receives routing and timing metadata."
+              description="Optional encrypted-relay HTTPS endpoint for offline envelope dropbox and backup sync."
               headerRight={
                 <label className="flex shrink-0 cursor-pointer items-center gap-2 text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
                   <input
@@ -428,27 +455,42 @@ export const SettingsModule: React.FC<SettingsModuleProps> = ({
 
             {/* Self-Hosting Bundle Export */}
             <SectionCard
-              title="Self-Hosting Deployment Bundle"
-              description="Export a single-command Docker Compose stack (Caddy strict CSP + PocketBase relay + Coturn TURN server)."
+              title="Self-Hosting Deployment Bundle (SQLite + Docker)"
+              description="Export the automated Docker Compose stack for the zero-knowledge Express + SQLite (WAL) + Bearer Token Auth backend with Caddy TLS and optional Coturn TURN relay."
             >
-              <div className="flex flex-wrap items-center gap-2 px-5 py-4">
+              <div className="flex flex-wrap items-center gap-2 px-4 py-3.5 sm:px-5 sm:py-4">
                 <Input
                   mono
                   value={selfHostDomain}
                   onChange={(e) => setSelfHostDomain(e.target.value)}
-                  placeholder="workspace.example.com"
-                  className="min-w-[200px] flex-1"
+                  placeholder="sync.example.com"
+                  className="min-w-0 w-full sm:min-w-[200px] sm:flex-1"
                 />
+                <Button
+                  variant="primary"
+                  size="sm"
+                  onClick={() => {
+                    downloadTextFile(
+                      'setup.sh',
+                      generateSetupScript(selfHostDomain || 'sync.example.com'),
+                      'text/x-shellscript'
+                    );
+                    onNotify('Downloaded automated setup.sh', 'ok');
+                  }}
+                >
+                  <Download className="h-3.5 w-3.5" strokeWidth={1.5} />
+                  setup.sh
+                </Button>
                 <Button
                   variant="secondary"
                   size="sm"
                   onClick={() => {
                     downloadTextFile(
                       'docker-compose.yml',
-                      generateDockerCompose(selfHostDomain || 'workspace.example.com'),
+                      generateDockerCompose(selfHostDomain || 'sync.example.com'),
                       'text/yaml'
                     );
-                    onNotify('Downloaded docker-compose.yml', 'ok');
+                    onNotify('Downloaded docker-compose.yml (Express + SQLite + Caddy + Coturn)', 'ok');
                   }}
                 >
                   <Download className="h-3.5 w-3.5" strokeWidth={1.5} />
@@ -458,17 +500,118 @@ export const SettingsModule: React.FC<SettingsModuleProps> = ({
                   variant="secondary"
                   size="sm"
                   onClick={() => {
+                    downloadTextFile('Dockerfile', generateDockerfile(), 'text/plain');
+                    onNotify('Downloaded hardened non-root Dockerfile', 'ok');
+                  }}
+                >
+                  <Download className="h-3.5 w-3.5" strokeWidth={1.5} />
+                  Dockerfile
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => {
                     downloadTextFile(
                       'Caddyfile',
-                      generateCaddyfile(selfHostDomain || 'workspace.example.com'),
+                      generateCaddyfile(selfHostDomain || 'sync.example.com'),
                       'text/plain'
                     );
-                    onNotify('Downloaded Caddyfile with strict CSP headers', 'ok');
+                    onNotify('Downloaded Caddyfile with strict TLS headers', 'ok');
                   }}
                 >
                   <Download className="h-3.5 w-3.5" strokeWidth={1.5} />
                   Caddyfile
                 </Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => {
+                    downloadTextFile(
+                      '.env.example',
+                      generateSelfHostEnvExample(selfHostDomain || 'sync.example.com'),
+                      'text/plain'
+                    );
+                    onNotify('Downloaded .env.example template', 'ok');
+                  }}
+                >
+                  <Download className="h-3.5 w-3.5" strokeWidth={1.5} />
+                  .env.example
+                </Button>
+              </div>
+              <div
+                className="border-t px-5 py-3 text-[11.5px] leading-relaxed"
+                style={{ borderColor: 'var(--border-hairline)', color: 'var(--text-muted)' }}
+              >
+                Full runnable bundle (<span className="font-mono-tabular">server.mjs</span>, <span className="font-mono-tabular">docker-compose.yml</span>, <span className="font-mono-tabular">setup.sh</span>, <span className="font-mono-tabular">README.md</span>) is ready in <span className="font-mono-tabular">/self-host</span>. Run <span className="font-mono-tabular">./setup.sh {selfHostDomain || 'sync.example.com'}</span> on any Docker host to generate fresh 256-bit tokens and start SQLite WAL storage.
+              </div>
+            </SectionCard>
+
+            {/* Portable HTML & Cloudflare Edge Blueprint */}
+            <SectionCard
+              title="Portable Backup & Cloudflare Edge Blueprint"
+              description="Export a standalone offline .html viewer (zero private keys leaked) or download a ready-to-deploy Cloudflare Worker + D1 schema for afno.me."
+            >
+              <div className="flex flex-wrap items-center gap-2 px-5 py-4">
+                <Button
+                  variant="primary"
+                  size="sm"
+                  onClick={() => {
+                    void generatePortableHtmlBackup(vaultHandle ?? `demo@${prefs.defaultDomain || 'afno.me'}`).then(
+                      (html) => {
+                        downloadTextFile('afno-portable-backup.html', html, 'text/html');
+                        onNotify('Downloaded afno-portable-backup.html (offline viewer, no private keys).', 'ok');
+                      }
+                    );
+                  }}
+                >
+                  <Download className="h-3.5 w-3.5" strokeWidth={1.5} />
+                  Portable Backup (.html)
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => {
+                    const dom = selfHostDomain || prefs.defaultDomain || 'afno.me';
+                    downloadTextFile('worker.js', generateCloudflareWorker(dom, `wss://relay.${dom}`), 'application/javascript');
+                    onNotify('Downloaded Cloudflare worker.js', 'ok');
+                  }}
+                >
+                  <Download className="h-3.5 w-3.5" strokeWidth={1.5} />
+                  worker.js
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => {
+                    downloadTextFile('schema.sql', generateCloudflareD1Schema(), 'text/sql');
+                    onNotify('Downloaded D1 composite schema.sql', 'ok');
+                  }}
+                >
+                  <Download className="h-3.5 w-3.5" strokeWidth={1.5} />
+                  schema.sql
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => {
+                    const dom = selfHostDomain || prefs.defaultDomain || 'afno.me';
+                    downloadTextFile('wrangler.toml', generateWranglerToml(dom), 'text/plain');
+                    onNotify('Downloaded wrangler.toml', 'ok');
+                  }}
+                >
+                  <Download className="h-3.5 w-3.5" strokeWidth={1.5} />
+                  wrangler.toml
+                </Button>
+              </div>
+            </SectionCard>
+
+            {/* External Email / Calendar Bridge Guide */}
+            <SectionCard
+              title="External Bridges (IMAP / SMTP / CalDAV)"
+              description="Actionable setup guides for connecting standard mail and calendar servers alongside Afno without storing passwords in your browser."
+            >
+              <div className="px-5 py-4">
+                <ExternalBridgeGuide onNotify={onNotify} />
               </div>
             </SectionCard>
 

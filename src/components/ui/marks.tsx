@@ -8,14 +8,14 @@ export interface MarkProps {
 }
 
 /**
- * Minimal geometric vault-frame mark for nWokspace.
+ * Minimal geometric vault-frame mark for Afno Workspace.
  * Built strictly on a 20×20 integer grid with uniform 1.5px monoline strokes.
  */
 export const BrandMark: React.FC<MarkProps> = ({
   className,
   size = 18,
   style,
-  title = 'nWokspace',
+  title = 'Afno Workspace',
 }) => (
   <svg
     width={size}

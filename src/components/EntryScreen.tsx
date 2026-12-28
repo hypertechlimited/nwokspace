@@ -6,14 +6,16 @@ import {
   Copy,
   Fingerprint,
   KeyRound,
+  Lock,
   ShieldCheck,
   Upload,
 } from 'lucide-react';
-import { generateRecoveryPhrase } from '../core/bip39';
+import { generateRecoveryPhrase, isValidRecoveryPhrase, normalizePhrase } from '../core/bip39';
 import {
   OWASP_PBKDF2_ITERATIONS,
   checkWebAuthnPRFSupport,
   createWrappedSessionDek,
+  decryptSnapshot,
   derivePinVerifier,
   generateDeviceSubkey,
   generateIdentityKeySuite,
@@ -21,8 +23,22 @@ import {
   randomB64,
   registerWebAuthnPRF,
 } from '../core/crypto';
+import {
+  decryptBackupArchive,
+  restoreFullBackupPayload,
+} from '../core/backupArchive';
 import { copyWithAutoClear } from '../core/crossTabLock';
 import { db, requestPersistentStorage } from '../core/db';
+import {
+  LOCAL_DOMAIN,
+  PLATFORM_DOMAIN,
+  checkHandleAvailability,
+  claimServerHandle,
+  getDomainForTier,
+  isValidDomainName,
+  parseAndValidateHandle,
+  type HandleCheckResult,
+} from '../core/hybridIdentity';
 import { setSessionDek, zeroizeBytes } from '../core/sessionDek';
 import {
   deriveKeyBytesWithFallback,
@@ -32,16 +48,21 @@ import {
 } from '../core/workerClient';
 import type {
   DeviceSubkey,
+  EncryptedBackupSnapshot,
+  IdentityTier,
   KdfAlgorithm,
+  VaultProfileType,
   VaultRecord,
 } from '../core/types';
 import { BrandMark, StatusMark } from './ui/marks';
-import { Button, FieldLabel, Input, MetaLine, SurfaceCard } from './ui/primitives';
+import { Button, FieldLabel, Input, MetaLine, SegmentedControl, SurfaceCard, Textarea } from './ui/primitives';
 
 interface EntryScreenProps {
   defaultDomain: string;
   powDifficulty: number;
   initialMode?: 'welcome' | 'create' | 'restore';
+  existingVaultCount?: number;
+  onCancelToLock?: () => void;
   onVaultCreated: (vault: VaultRecord) => void;
   onExploreWorkspace: () => void;
   onNotify: (msg: string, tone?: 'neutral' | 'ok' | 'warn' | 'err') => void;
@@ -51,6 +72,8 @@ export const EntryScreen: React.FC<EntryScreenProps> = ({
   defaultDomain,
   powDifficulty,
   initialMode = 'welcome',
+  existingVaultCount = 0,
+  onCancelToLock,
   onVaultCreated,
   onExploreWorkspace,
   onNotify,
@@ -59,8 +82,18 @@ export const EntryScreen: React.FC<EntryScreenProps> = ({
   const [step, setStep] = useState<1 | 2 | 3>(1);
 
   // Create vault state
+  const [profileType, setProfileType] = useState<VaultProfileType>(
+    existingVaultCount > 0 ? 'work' : 'personal'
+  );
+  const [profileLabel, setProfileLabel] = useState(
+    existingVaultCount > 0 ? 'Work' : 'Personal'
+  );
   const [username, setUsername] = useState('');
-  const [domain, setDomain] = useState(defaultDomain || 'nwokspace.local');
+  const [identityTier, setIdentityTier] = useState<IdentityTier>('platform');
+  const [customDomain, setCustomDomain] = useState('');
+  const [domain, setDomain] = useState(defaultDomain || PLATFORM_DOMAIN);
+  const [handleCheck, setHandleCheck] = useState<HandleCheckResult | null>(null);
+  const [checkingHandle, setCheckingHandle] = useState(false);
   const [pin, setPin] = useState('');
   const [pinConfirm, setPinConfirm] = useState('');
   const [phrase, setPhrase] = useState<string[]>([]);
@@ -72,13 +105,53 @@ export const EntryScreen: React.FC<EntryScreenProps> = ({
   const [powProgress, setPowProgress] = useState<PowProgress | null>(null);
   const [error, setError] = useState('');
 
+  // Restore snapshot state
+  const [restorePassphrase, setRestorePassphrase] = useState('');
+  const [restorePhraseInput, setRestorePhraseInput] = useState('');
+  const [restoreFile, setRestoreFile] = useState<File | null>(null);
+
   useEffect(() => {
     void checkWebAuthnPRFSupport().then(setPrfSupported);
   }, []);
 
-  const sanitizedUser = username.trim().toLowerCase().replace(/[^a-z0-9._-]/g, '');
-  const sanitizedDomain = domain.trim().toLowerCase().replace(/[^a-z0-9.-]/g, '') || 'nwokspace.local';
-  const fullHandle = sanitizedUser ? `@${sanitizedUser}@${sanitizedDomain}` : '';
+  const effectiveDomain = getDomainForTier(identityTier, customDomain || domain);
+  const parsedHandle = parseAndValidateHandle(username, effectiveDomain, {
+    allowDemo: identityTier === 'local',
+  });
+  const sanitizedUser = parsedHandle.display;
+  const sanitizedDomain = parsedHandle.domain || PLATFORM_DOMAIN;
+  const fullHandle = sanitizedUser ? `${sanitizedUser}@${sanitizedDomain}` : '';
+
+  useEffect(() => {
+    if (mode !== 'create' || step !== 1 || !username.trim()) {
+      setHandleCheck(null);
+      return;
+    }
+    if (!parsedHandle.ok) {
+      setHandleCheck({
+        available: false,
+        canonical: parsedHandle.canonical,
+        domain: parsedHandle.domain,
+        handle: fullHandle,
+        reason: parsedHandle.reason,
+      });
+      return;
+    }
+    let cancelled = false;
+    setCheckingHandle(true);
+    const timer = window.setTimeout(() => {
+      void checkHandleAvailability(parsedHandle.display, effectiveDomain).then((res) => {
+        if (!cancelled) {
+          setHandleCheck(res);
+          setCheckingHandle(false);
+        }
+      });
+    }, 280);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [mode, step, username, effectiveDomain, parsedHandle.ok, parsedHandle.display, parsedHandle.canonical, parsedHandle.domain, parsedHandle.reason, fullHandle]);
 
   const startCreateFlow = () => {
     setError('');
@@ -87,16 +160,28 @@ export const EntryScreen: React.FC<EntryScreenProps> = ({
     setMode('create');
   };
 
-  const handleNextFromIdentity = () => {
+  const handleNextFromIdentity = async () => {
     setError('');
-    if (sanitizedUser.length < 2) {
-      setError('Choose a handle with at least 2 alphanumeric characters.');
+    if (identityTier === 'custom' && !isValidDomainName(effectiveDomain)) {
+      setError('Enter a valid custom domain (e.g. yourbrand.com).');
       return;
     }
-    if (!sanitizedDomain.includes('.')) {
-      setError('Enter a valid namespace domain (e.g. nwokspace.local).');
+    const validation = parseAndValidateHandle(username, effectiveDomain, {
+      allowDemo: identityTier === 'local',
+    });
+    if (!validation.ok) {
+      setError(validation.reason || 'Choose a valid handle.');
       return;
     }
+    if (identityTier === 'platform') {
+      const check = await checkHandleAvailability(validation.display, effectiveDomain);
+      setHandleCheck(check);
+      if (!check.available && !check.offlineFallback) {
+        setError(check.reason || 'That handle is already claimed.');
+        return;
+      }
+    }
+    setDomain(effectiveDomain);
     setStep(2);
   };
 
@@ -157,11 +242,52 @@ export const EntryScreen: React.FC<EntryScreenProps> = ({
         webauthn = await registerWebAuthnPRF(fullHandle);
       }
 
+      const vaultId =
+        existingVaultCount === 0
+          ? 'primary'
+          : `vault-${Date.now().toString(36)}-${crypto.getRandomValues(new Uint8Array(3)).reduce((a, b) => a + b.toString(16).padStart(2, '0'), '')}`;
+
+      const cleanLabel =
+        profileLabel.trim() ||
+        (profileType === 'work' ? 'Work' : profileType === 'custom' ? 'Vault' : 'Personal');
+
+      let claimedAt: number | undefined;
+      if (identityTier === 'platform') {
+        try {
+          const claimRes = await claimServerHandle({
+            username: sanitizedUser,
+            domain: sanitizedDomain,
+            keySuite: keyData.keySuite,
+            signingPrivateKey: keyData.signingKeyPair.privateKey,
+            signingPublicJwk: keyData.signingPublicJwk,
+            fingerprint: keyData.fingerprint,
+            powNonce: pow.nonce,
+            powHash: pow.hash,
+            powDifficulty,
+          });
+          if (claimRes.ok) {
+            claimedAt = claimRes.claimedAt;
+          } else if (claimRes.error && /already claimed/i.test(claimRes.error)) {
+            throw new Error(claimRes.error);
+          }
+        } catch (claimErr) {
+          if (claimErr instanceof Error && /already claimed/i.test(claimErr.message)) {
+            throw claimErr;
+          }
+          // Offline or unreachable registry — vault still creates locally and can claim later
+        }
+      }
+
       const vault: VaultRecord = {
-        id: 'primary',
+        id: vaultId,
+        label: cleanLabel,
+        profileType,
+        lastUsedAt: Date.now(),
         handle: fullHandle,
         username: sanitizedUser,
         domain: sanitizedDomain,
+        identityTier,
+        claimedAt,
         keySuite: keyData.keySuite,
         signingKeyPair: keyData.signingKeyPair,
         exchangeKeyPair: keyData.exchangeKeyPair,
@@ -194,6 +320,7 @@ export const EntryScreen: React.FC<EntryScreenProps> = ({
         createdAt: Date.now(),
         lastActiveAt: Date.now(),
         isCurrent: true,
+        vaultId,
       };
 
       await db.transaction('rw', [db.vault, db.devices], async () => {
@@ -202,7 +329,12 @@ export const EntryScreen: React.FC<EntryScreenProps> = ({
       });
 
       await requestPersistentStorage();
-      onNotify(`Vault ${fullHandle} created (${pow.elapsedMs}ms PoW).`, 'ok');
+      onNotify(
+        claimedAt
+          ? `Vault ${fullHandle} claimed & created (${pow.elapsedMs}ms PoW).`
+          : `Vault ${fullHandle} created locally (${pow.elapsedMs}ms PoW).`,
+        'ok'
+      );
       onVaultCreated(vault);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to create vault.');
@@ -211,9 +343,54 @@ export const EntryScreen: React.FC<EntryScreenProps> = ({
     }
   };
 
+  const handleRestoreSnapshot = async () => {
+    setError('');
+    if (!restoreFile) {
+      setError('Select an encrypted Afno backup JSON file.');
+      return;
+    }
+    if (!restorePassphrase) {
+      setError('Enter the backup passphrase.');
+      return;
+    }
+    const words = normalizePhrase(restorePhraseInput);
+    if (words.length > 0 && !isValidRecoveryPhrase(words)) {
+      setError('Optional recovery phrase must contain 12 valid words.');
+      return;
+    }
+
+    setWorking(true);
+    try {
+      const text = await restoreFile.text();
+      const snapshot = JSON.parse(text) as EncryptedBackupSnapshot;
+      const decrypted = await decryptBackupArchive(snapshot, restorePassphrase);
+      const summary = await restoreFullBackupPayload(decrypted);
+
+      onNotify(
+        `Restored backup (${summary.docs} docs, ${summary.blobs} Drive blobs, ${summary.sheets} sheets, ${summary.boards} boards). Set a new PIN to lock this device.`,
+        'ok'
+      );
+      setUsername(decrypted.username || 'restored');
+      setDomain(decrypted.domain || defaultDomain || PLATFORM_DOMAIN);
+      if (decrypted.domain === LOCAL_DOMAIN) setIdentityTier('local');
+      else if (!decrypted.domain || decrypted.domain === PLATFORM_DOMAIN) setIdentityTier('platform');
+      else {
+        setIdentityTier('custom');
+        setCustomDomain(decrypted.domain);
+      }
+      setPhrase(words.length === 12 ? words : generateRecoveryPhrase());
+      setMode('create');
+      setStep(3);
+    } catch {
+      setError('Could not decrypt snapshot. Verify passphrase and file integrity.');
+    } finally {
+      setWorking(false);
+    }
+  };
+
   return (
     <div
-      className="nw-entry-stage flex min-h-screen w-full items-center justify-center px-5 py-10"
+      className="nw-entry-stage flex min-h-[100dvh] w-full items-center justify-center px-4 py-8 sm:px-6 sm:py-10"
       style={{ color: 'var(--text-primary)' }}
     >
       <div className="w-full max-w-[660px] nw-animate-in">
@@ -223,10 +400,10 @@ export const EntryScreen: React.FC<EntryScreenProps> = ({
               <div className="flex items-center gap-2.5">
                 <BrandMark size={20} style={{ color: 'var(--text-primary)' }} />
                 <span className="text-[14px] font-semibold tracking-[-0.02em] whitespace-nowrap">
-                  nWokspace
+                  Afno Workspace
                 </span>
               </div>
-              <MetaLine items={['Local-first', 'Zero email', 'P2P']} mono />
+              <MetaLine items={['Local-first', 'No email signup', 'Offline ready']} mono />
             </div>
 
             <h1
@@ -237,26 +414,22 @@ export const EntryScreen: React.FC<EntryScreenProps> = ({
                 textWrap: 'balance',
               }}
             >
-              Encrypted inbox, calm docs, and drive—owned on your device.
+              Mail, docs, calendar, and drive stored on your own device.
             </h1>
             <p
               className="mt-4 max-w-lg text-[14px] leading-[1.6]"
               style={{ color: 'var(--text-muted)' }}
             >
-              Claim a cryptographic{' '}
-              <span className="font-mono-tabular" style={{ color: 'var(--text-secondary)' }}>
-                @username@domain
-              </span>{' '}
-              vault backed by non-extractable browser keys, or enter the workspace immediately and claim your identity later.
+              Create a Personal or Work vault backed by non-extractable browser keys, or open the workspace right away and set up a vault later.
             </p>
 
             <div className="mt-8 flex flex-wrap items-center gap-2.5">
               <Button variant="primary" size="lg" onClick={startCreateFlow}>
                 <KeyRound className="h-3.5 w-3.5" strokeWidth={1.5} />
-                Create Identity Vault
+                Create Vault
               </Button>
               <Button variant="secondary" size="lg" onClick={onExploreWorkspace}>
-                Enter Workspace
+                Open Workspace
                 <ArrowRight className="h-3.5 w-3.5" strokeWidth={1.5} />
               </Button>
               <Button
@@ -270,6 +443,11 @@ export const EntryScreen: React.FC<EntryScreenProps> = ({
                 <Upload className="h-3.5 w-3.5" strokeWidth={1.5} />
                 Restore Backup
               </Button>
+              {onCancelToLock && (
+                <Button variant="ghost" size="lg" onClick={onCancelToLock}>
+                  Back to Vaults
+                </Button>
+              )}
             </div>
 
             <div
@@ -278,26 +456,26 @@ export const EntryScreen: React.FC<EntryScreenProps> = ({
             >
               <div>
                 <p className="text-[12.5px] font-medium" style={{ color: 'var(--text-primary)' }}>
-                  Non-extractable keys
+                  Afno Mail
                 </p>
                 <p className="mt-1.5 text-xs leading-relaxed" style={{ color: 'var(--text-muted)' }}>
-                  Ed25519/X25519 keypairs stay inside IndexedDB and cannot be read out as raw bytes.
+                  Encrypted inbox with safety codes, Requests filtering, and direct peer transfer.
                 </p>
               </div>
               <div>
                 <p className="text-[12.5px] font-medium" style={{ color: 'var(--text-primary)' }}>
-                  Direct P2P sync
+                  Afno Docs
                 </p>
                 <p className="mt-1.5 text-xs leading-relaxed" style={{ color: 'var(--text-muted)' }}>
-                  Encrypted WebRTC channels over serverless Nostr or MQTT relays with signed handshakes.
+                  Local-first editor with wiki-links, tasks, locked notes, and cross-module graph.
                 </p>
               </div>
               <div>
                 <p className="text-[12.5px] font-medium" style={{ color: 'var(--text-primary)' }}>
-                  Offline-first storage
+                  Afno Drive
                 </p>
                 <p className="mt-1.5 text-xs leading-relaxed" style={{ color: 'var(--text-muted)' }}>
-                  Inbox envelopes and Docs network updates are encrypted. Drive files use AES-GCM with keys wrapped by an unlocked vault. Local message rows and Docs edit history remain readable to this browser profile.
+                  Private file storage with encrypted #key links and optional local folder sync.
                 </p>
               </div>
             </div>
@@ -313,7 +491,14 @@ export const EntryScreen: React.FC<EntryScreenProps> = ({
               <Button
                 variant="ghost"
                 size="sm"
-                onClick={() => (step === 1 ? setMode('welcome') : setStep((s) => (s - 1) as 1 | 2))}
+                onClick={() => {
+                  if (step === 1) {
+                    if (onCancelToLock && initialMode === 'create') onCancelToLock();
+                    else setMode('welcome');
+                  } else {
+                    setStep((s) => (s - 1) as 1 | 2);
+                  }
+                }}
                 className="-ml-2"
               >
                 <ArrowLeft className="h-3.5 w-3.5" strokeWidth={1.5} />
@@ -344,42 +529,131 @@ export const EntryScreen: React.FC<EntryScreenProps> = ({
             <div className="p-6 sm:p-8">
               {step === 1 && (
                 <div>
-                  <h2 className="text-[18px] font-semibold tracking-[-0.02em]">Claim your handle</h2>
+                  <h2 className="text-[18px] font-semibold tracking-[-0.02em]">
+                    {existingVaultCount > 0 ? 'Add vault profile' : 'Create your Afno Vault'}
+                  </h2>
                   <p className="mt-1.5 text-xs leading-relaxed" style={{ color: 'var(--text-muted)' }}>
-                    No email required. A brief SHA-256 Proof-of-Work guard runs in a background worker when generating your vault.
+                    One cryptographic identity automatically unlocks isolated Self and Work modes. Start offline on <span className="font-mono-tabular">{LOCAL_DOMAIN}</span>, claim <span className="font-mono-tabular">{PLATFORM_DOMAIN}</span>, or bring your own domain.
                   </p>
 
-                  <div className="mt-6 grid grid-cols-1 gap-4 sm:grid-cols-2">
+                  <div className="mt-5">
+                    <FieldLabel label="Namespace tier">
+                      <SegmentedControl<IdentityTier>
+                        fullWidth
+                        ariaLabel="Namespace tier"
+                        value={identityTier}
+                        onChange={(tier) => {
+                          setIdentityTier(tier);
+                          setError('');
+                          if (tier === 'local') setDomain(LOCAL_DOMAIN);
+                          else if (tier === 'platform') setDomain(PLATFORM_DOMAIN);
+                        }}
+                        options={[
+                          { value: 'platform', label: 'afno.me (Default)' },
+                          { value: 'local', label: 'local.afno.me' },
+                          { value: 'custom', label: 'Custom Domain' },
+                        ]}
+                      />
+                    </FieldLabel>
+                  </div>
+
+                  <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2">
                     <FieldLabel label="Username">
                       <Input
                         type="text"
                         mono
                         value={username}
                         onChange={(e) => setUsername(e.target.value)}
-                        placeholder="alex"
+                        placeholder={identityTier === 'local' ? 'demo' : 'alex'}
                         autoFocus
                       />
                     </FieldLabel>
-                    <FieldLabel label="Namespace domain">
+                    <FieldLabel
+                      label={identityTier === 'custom' ? 'Your domain' : 'Assigned domain'}
+                      hint={identityTier === 'custom' ? 'Verify DNS in Vault' : 'Upgrade anytime'}
+                    >
+                      {identityTier === 'custom' ? (
+                        <Input
+                          type="text"
+                          mono
+                          value={customDomain}
+                          onChange={(e) => setCustomDomain(e.target.value)}
+                          placeholder="yourdomain.com"
+                        />
+                      ) : (
+                        <Input type="text" mono readOnly value={effectiveDomain} />
+                      )}
+                    </FieldLabel>
+                  </div>
+
+                  <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2">
+                    <FieldLabel label="Default identity label">
                       <Input
                         type="text"
-                        mono
-                        value={domain}
-                        onChange={(e) => setDomain(e.target.value)}
-                        placeholder="nwokspace.local"
+                        value={profileLabel}
+                        onChange={(e) => setProfileLabel(e.target.value)}
+                        placeholder="e.g. Primary, Alex, Studio"
+                      />
+                    </FieldLabel>
+                    <FieldLabel label="Extra vault type">
+                      <SegmentedControl<VaultProfileType>
+                        fullWidth
+                        ariaLabel="Vault profile type"
+                        value={profileType}
+                        onChange={(val) => {
+                          setProfileType(val);
+                          if (val === 'personal') setProfileLabel('Personal');
+                          else if (val === 'work') setProfileLabel('Work');
+                        }}
+                        options={[
+                          { value: 'personal', label: 'Personal' },
+                          { value: 'work', label: 'Work' },
+                          { value: 'custom', label: 'Custom' },
+                        ]}
                       />
                     </FieldLabel>
                   </div>
 
                   {fullHandle && (
                     <div
-                      className="mt-5 flex items-center gap-2.5 border-t pt-4 text-xs"
+                      className="mt-5 flex flex-wrap items-center justify-between gap-2 border-t pt-4 text-xs"
                       style={{ borderColor: 'var(--border-hairline)', color: 'var(--text-muted)' }}
                     >
-                      <StatusMark variant="verified" size={14} style={{ color: 'var(--accent)' }} />
-                      <span>Identity handle</span>
-                      <span className="font-mono-tabular font-medium" style={{ color: 'var(--text-primary)' }}>
-                        {fullHandle}
+                      <div className="flex items-center gap-2">
+                        <StatusMark
+                          variant={
+                            checkingHandle
+                              ? 'syncing'
+                              : handleCheck && !handleCheck.available
+                                ? 'error'
+                                : 'verified'
+                          }
+                          size={14}
+                          style={{ color: 'var(--accent)' }}
+                        />
+                        <span className="font-mono-tabular font-medium" style={{ color: 'var(--text-primary)' }}>
+                          {fullHandle}
+                        </span>
+                      </div>
+                      <span
+                        className="text-[11px]"
+                        style={{
+                          color: checkingHandle
+                            ? 'var(--text-faint)'
+                            : handleCheck && !handleCheck.available
+                              ? 'var(--semantic-err)'
+                              : 'var(--semantic-ok)',
+                        }}
+                      >
+                        {checkingHandle
+                          ? 'Checking registry…'
+                          : handleCheck?.reason
+                            ? handleCheck.reason
+                            : identityTier === 'local'
+                              ? 'Local-only (upgradeable anytime)'
+                              : identityTier === 'custom'
+                                ? 'Ready · verify DNS inside Vault'
+                                : 'Available on registry'}
                       </span>
                     </div>
                   )}
@@ -395,7 +669,7 @@ export const EntryScreen: React.FC<EntryScreenProps> = ({
                     <Button variant="ghost" onClick={onExploreWorkspace}>
                       Skip for now
                     </Button>
-                    <Button variant="primary" onClick={handleNextFromIdentity}>
+                    <Button variant="primary" onClick={() => void handleNextFromIdentity()}>
                       Continue
                       <ArrowRight className="h-3.5 w-3.5" strokeWidth={1.5} />
                     </Button>
@@ -567,31 +841,54 @@ export const EntryScreen: React.FC<EntryScreenProps> = ({
                 Back
               </Button>
               <span className="text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
-                Restore a workspace snapshot
+                Restore encrypted snapshot
               </span>
             </div>
 
-            <div className="p-6 sm:p-8">
-              <h2 className="text-[18px] font-semibold tracking-[-0.02em]">
-                Open a vault before restoring
-              </h2>
-              <p className="mt-2 max-w-xl text-sm leading-relaxed" style={{ color: 'var(--text-muted)' }}>
-                If you already have a vault, unlock it and open <span className="font-medium" style={{ color: 'var(--text-primary)' }}>Vault → Restore Snapshot</span>. If this device needs a new vault, create one below, then restore your workspace content from that same Vault screen. Restore needs an unlocked vault to secure Drive file keys for this device.
-              </p>
-              <div
-                className="mt-5 rounded-md border px-4 py-3 text-xs leading-relaxed"
-                style={{
-                  borderColor: 'var(--border-hairline)',
-                  color: 'var(--text-secondary)',
-                  backgroundColor: 'var(--bg-surface)',
-                }}
-              >
-                Backups do not include account identity keys or mounted-folder permissions. Creating a vault here makes a new identity; peers will see a key change even if you reuse the same handle.
-              </div>
-              <div className="mt-7 flex justify-end">
-                <Button variant="accent" onClick={startCreateFlow}>
-                  <KeyRound className="h-3.5 w-3.5" strokeWidth={1.5} />
-                  Create a Vault
+            <div className="space-y-4 p-6 sm:p-8">
+              <FieldLabel label="Backup file (.json)">
+                <input
+                  type="file"
+                  accept="application/json,.json"
+                  onChange={(e) => setRestoreFile(e.target.files?.[0] ?? null)}
+                  className="nw-input block w-full cursor-pointer px-3 py-2 text-xs file:mr-3 file:rounded-[4px] file:border-0 file:bg-transparent file:text-xs file:font-medium"
+                />
+              </FieldLabel>
+
+              <FieldLabel label="Backup passphrase">
+                <Input
+                  type="password"
+                  value={restorePassphrase}
+                  onChange={(e) => setRestorePassphrase(e.target.value)}
+                  placeholder="Passphrase used during export"
+                />
+              </FieldLabel>
+
+              <FieldLabel label="12-word recovery phrase" hint="Optional">
+                <Textarea
+                  rows={2}
+                  mono
+                  value={restorePhraseInput}
+                  onChange={(e) => setRestorePhraseInput(e.target.value)}
+                  placeholder="word1 word2 word3 …"
+                />
+              </FieldLabel>
+
+              {error && (
+                <p className="flex items-center gap-2 text-xs" style={{ color: 'var(--semantic-err)' }}>
+                  <StatusMark variant="error" size={13} />
+                  {error}
+                </p>
+              )}
+
+              <div className="flex justify-end pt-3">
+                <Button
+                  variant="accent"
+                  disabled={working}
+                  onClick={() => void handleRestoreSnapshot()}
+                >
+                  <Lock className="h-3.5 w-3.5" strokeWidth={1.5} />
+                  {working ? 'Decrypting…' : 'Decrypt & Restore'}
                 </Button>
               </div>
             </div>

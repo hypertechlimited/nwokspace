@@ -1,8 +1,14 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { RefreshCw, ShieldCheck, Trash2 } from 'lucide-react';
+import { Copy, Play, RefreshCw, ShieldCheck, Trash2 } from 'lucide-react';
 import { StatusMark } from '../../components/ui/marks';
 import { Button, SectionCard, SettingRow } from '../../components/ui/primitives';
 import { formatBytes, formatRelativeTime, requestPersistentStorage } from '../../core/db';
+import {
+  probeWebRtcIce,
+  runCryptoSelfTests,
+  type CryptoTestResult,
+  type IceProbeReport,
+} from '../../core/diagnostics';
 import {
   probeNativeCapabilities,
   type NativeCapabilityItem,
@@ -14,16 +20,22 @@ import {
   useMountedRef,
   type WorkspaceHealthReport,
 } from '../../core/safeAsync';
+import type { HarnessPrefs } from '../../core/types';
 
 interface HealthCheckTabProps {
+  prefs: HarnessPrefs;
   onNotify: (msg: string, tone?: 'neutral' | 'ok' | 'warn' | 'err') => void;
 }
 
-export const HealthCheckTab: React.FC<HealthCheckTabProps> = ({ onNotify }) => {
+export const HealthCheckTab: React.FC<HealthCheckTabProps> = ({ prefs, onNotify }) => {
   const mountedRef = useMountedRef();
   const [report, setReport] = useState<WorkspaceHealthReport | null>(null);
   const [capabilities, setCapabilities] = useState<NativeCapabilityItem[]>([]);
+  const [cryptoTests, setCryptoTests] = useState<CryptoTestResult[] | null>(null);
+  const [iceProbe, setIceProbe] = useState<IceProbeReport | null>(null);
   const [running, setRunning] = useState(false);
+  const [runningCrypto, setRunningCrypto] = useState(false);
+  const [runningIce, setRunningIce] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
 
   const runScan = useCallback(async () => {
@@ -139,6 +151,26 @@ export const HealthCheckTab: React.FC<HealthCheckTabProps> = ({ onNotify }) => {
 
         <div className="flex flex-wrap items-center justify-end gap-2 px-5 py-3.5">
           <Button
+            variant="ghost"
+            size="xs"
+            onClick={() => {
+              const summary = {
+                generatedAt: new Date().toISOString(),
+                dbOpen: report?.dbOpen,
+                schemaVersion: report?.schemaVersion,
+                storage: report?.storage,
+                relayStrategy: prefs.relayStrategy,
+                cryptoTests: cryptoTests?.map((t) => ({ id: t.id, passed: t.passed, durationMs: t.durationMs })),
+                iceProbe,
+              };
+              void navigator.clipboard.writeText(JSON.stringify(summary, null, 2));
+              onNotify('Copied zero-secret diagnostic report.', 'ok');
+            }}
+          >
+            <Copy className="h-3.5 w-3.5" strokeWidth={1.5} />
+            Copy Report
+          </Button>
+          <Button
             variant="secondary"
             size="xs"
             disabled={busyAction === 'prune'}
@@ -163,6 +195,110 @@ export const HealthCheckTab: React.FC<HealthCheckTabProps> = ({ onNotify }) => {
           >
             <RefreshCw className={`h-3.5 w-3.5 ${running ? 'animate-spin' : ''}`} strokeWidth={1.5} />
             {running ? 'Scanning…' : 'Run Diagnostic Scan'}
+          </Button>
+        </div>
+      </SectionCard>
+
+      {/* Automated Security & Cryptographic Self-Test Suite */}
+      <SectionCard
+        title="Security & Crypto Self-Test"
+        description="Runs live checks for keypairs, AES-256-GCM AAD rejection, Sealed-Sender v3, SHA-256 worker parity, CSPRNG entropy, HTML XSS sanitizer, plaintext localStorage leaks, CSP enforcement, and multi-vault isolation."
+      >
+        {cryptoTests && (
+          <div className="divide-y" style={{ borderColor: 'var(--border-hairline)' }}>
+            {cryptoTests.map((t) => (
+              <SettingRow key={t.id} label={t.label} description={t.detail}>
+                <span
+                  className="inline-flex items-center gap-1.5 font-mono-tabular text-xs font-medium whitespace-nowrap"
+                  style={{ color: t.passed ? 'var(--semantic-ok)' : 'var(--semantic-err)' }}
+                >
+                  <StatusMark variant={t.passed ? 'verified' : 'changed'} size={13} />
+                  {t.passed ? `PASS · ${t.durationMs}ms` : 'FAIL'}
+                </span>
+              </SettingRow>
+            ))}
+          </div>
+        )}
+        <div className="flex justify-end px-5 py-3">
+          <Button
+            variant="secondary"
+            size="xs"
+            disabled={runningCrypto}
+            onClick={() => {
+              setRunningCrypto(true);
+              void runCryptoSelfTests()
+                .then((res) => {
+                  if (!mountedRef.current) return;
+                  setCryptoTests(res);
+                  const allOk = res.every((r) => r.passed);
+                  onNotify(
+                    allOk
+                      ? `All ${res.length} security & crypto checks passed.`
+                      : 'One or more security checks failed.',
+                    allOk ? 'ok' : 'err'
+                  );
+                })
+                .finally(() => {
+                  if (mountedRef.current) setRunningCrypto(false);
+                });
+            }}
+          >
+            <Play className="h-3 w-3" strokeWidth={1.5} />
+            {runningCrypto ? 'Running…' : 'Run Security & Crypto Audit'}
+          </Button>
+        </div>
+      </SectionCard>
+
+      {/* P2P Room & WebRTC ICE Diagnostics */}
+      <SectionCard
+        title="P2P Room & WebRTC Diagnostics"
+        description={`Active signaling strategy: ${prefs.relayStrategy.toUpperCase()} · Probes STUN/TURN ICE candidate gathering and latency.`}
+      >
+        {iceProbe && (
+          <div>
+            <SettingRow label="ICE NAT traversal" description={iceProbe.summary}>
+              <span
+                className="inline-flex items-center gap-1.5 font-mono-tabular text-xs font-medium"
+                style={{
+                  color:
+                    iceProbe.status === 'ok'
+                      ? 'var(--semantic-ok)'
+                      : iceProbe.status === 'warn'
+                        ? 'var(--semantic-warn)'
+                        : 'var(--semantic-err)',
+                }}
+              >
+                <StatusMark variant={iceProbe.status === 'ok' ? 'verified' : 'queued'} size={13} />
+                {iceProbe.candidatesFound} candidates · {iceProbe.gatherLatencyMs}ms
+              </span>
+            </SettingRow>
+            <SettingRow label="Configured servers">
+              <span className="font-mono-tabular text-xs" style={{ color: 'var(--text-secondary)' }}>
+                {iceProbe.stunConfigured} STUN · {iceProbe.turnConfigured} TURN
+              </span>
+            </SettingRow>
+          </div>
+        )}
+        <div className="flex justify-end px-5 py-3">
+          <Button
+            variant="secondary"
+            size="xs"
+            disabled={runningIce}
+            onClick={() => {
+              setRunningIce(true);
+              void probeWebRtcIce(prefs)
+                .then((res) => {
+                  if (!mountedRef.current) return;
+                  setIceProbe(res);
+                  onNotify(res.summary, res.status === 'ok' ? 'ok' : res.status === 'warn' ? 'warn' : 'err');
+                })
+                .finally(() => {
+                  if (mountedRef.current) setRunningIce(false);
+                });
+            }}
+          >
+            <Play className="h-3 w-3" strokeWidth={1.5} />
+            {runningIce ? 'Probing ICE…' : 'Probe WebRTC ICE'}
           </Button>
         </div>
       </SectionCard>

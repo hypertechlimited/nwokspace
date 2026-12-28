@@ -1,39 +1,58 @@
 /**
  * @file selfHost.ts
- * @description Generates ready-to-deploy self-hosting configuration files
- * (docker-compose.yml with PocketBase + Coturn + Caddy, and Caddyfile with
- * strict CSP headers) for Phase 4 optional self-hosting on any $5 VPS.
+ * @description Generates ready-to-deploy self-hosting configuration files for
+ * the zero-knowledge Afno Express + SQLite (WAL) + Bearer Token Auth + Caddy TLS
+ * + optional Coturn TURN stack.
  */
 
-export function generateDockerCompose(domain = 'workspace.example.com'): string {
-  return `# nWokspace Self-Hosted Stack (PWA + PocketBase Relay + Coturn TURN + Caddy TLS)
-# Deploy with: docker compose up -d
+export function generateDockerCompose(domain = 'sync.example.com'): string {
+  return `# Afno Workspace Self-Hosted Stack (Express + SQLite WAL + Caddy TLS + optional Coturn TURN)
+# Quick start: ./setup.sh ${domain}
+# With TURN relay: docker compose --profile turn up -d --build
+
 services:
+  afno-sync:
+    build: .
+    container_name: afno-sync
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      - AFNO_DATA_DIR=/data
+      - AFNO_DB_PATH=/data/afno.sqlite
+    volumes:
+      - afno_data:/data
+    expose:
+      - "3000"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/v1/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
   caddy:
     image: caddy:2-alpine
+    container_name: afno-caddy
     restart: unless-stopped
     ports:
       - "80:80"
       - "443:443"
     environment:
-      - DOMAIN=${domain}
+      - AFNO_DOMAIN=${domain}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      - ./dist:/srv/nwokspace:ro
       - caddy_data:/data
       - caddy_config:/config
     depends_on:
-      - pocketbase
-
-  pocketbase:
-    image: ghcr.io/muchobien/pocketbase:latest
-    restart: unless-stopped
-    command: ["serve", "--http=0.0.0.0:8090"]
-    volumes:
-      - pb_data:/pb_data
+      afno-sync:
+        condition: service_healthy
 
   coturn:
-    image: coturn/coturn:latest
+    image: coturn/coturn:4.6-alpine
+    container_name: afno-coturn
+    profiles: ["turn"]
     restart: unless-stopped
     network_mode: host
     command:
@@ -48,13 +67,13 @@ services:
       - --fingerprint
 
 volumes:
+  afno_data:
   caddy_data:
   caddy_config:
-  pb_data:
 `;
 }
 
-export function generateCaddyfile(domain = 'workspace.example.com'): string {
+export function generateCaddyfile(domain = 'sync.example.com'): string {
   return `${domain} {
   encode zstd gzip
 
@@ -62,20 +81,80 @@ export function generateCaddyfile(domain = 'workspace.example.com'): string {
     Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
     X-Content-Type-Options "nosniff"
     Referrer-Policy "no-referrer"
-    Permissions-Policy "camera=(), microphone=(), geolocation=()"
-    Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self' wss: https:; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+    Permissions-Policy "geolocation=(self), camera=(self), microphone=(self)"
+    Content-Security-Policy "default-src 'none'; frame-ancestors 'none'"
   }
 
-  handle /api/* {
-    reverse_proxy pocketbase:8090
+  # WebSocket live delta sync & WebRTC signaling relay
+  reverse_proxy /v1/ws afno-sync:3000
+
+  # Zero-knowledge Express + SQLite API
+  reverse_proxy /v1/* afno-sync:3000 {
+    transport http {
+      read_timeout 60s
+      write_timeout 60s
+    }
   }
 
-  handle {
-    root * /srv/nwokspace
-    try_files {path} /index.html
-    file_server
-  }
+  respond 404
 }
+`;
+}
+
+export function generateSelfHostEnvExample(domain = 'sync.example.com', appOrigin = 'https://workspace.example.com'): string {
+  return `# Afno Workspace Self-Hosted Sync Server Environment
+# Generate secrets securely via: openssl rand -hex 32
+AFNO_SYNC_TOKEN=
+AFNO_REQUIRE_AUTH=true
+AFNO_DOMAIN=${domain}
+APP_URL=${appOrigin}
+TURN_STATIC_SECRET=
+PORT=3000
+AFNO_DATA_DIR=/data
+AFNO_DB_PATH=/data/afno.sqlite
+`;
+}
+
+export function generateSetupScript(domain = 'sync.example.com'): string {
+  return `#!/usr/bin/env bash
+set -euo pipefail
+DOMAIN="\${1:-${domain}}"
+APP_ORIGIN="\${2:-https://\${DOMAIN}}"
+if [[ ! -f .env ]]; then
+  SYNC_TOKEN="$(openssl rand -hex 32)"
+  TURN_SECRET="$(openssl rand -hex 32)"
+  cat > .env <<EOF
+AFNO_SYNC_TOKEN=\${SYNC_TOKEN}
+AFNO_REQUIRE_AUTH=true
+AFNO_DOMAIN=\${DOMAIN}
+APP_URL=\${APP_ORIGIN}
+TURN_STATIC_SECRET=\${TURN_SECRET}
+PORT=3000
+AFNO_DATA_DIR=/data
+AFNO_DB_PATH=/data/afno.sqlite
+EOF
+  chmod 600 .env
+  echo "Generated .env with AFNO_SYNC_TOKEN=\${SYNC_TOKEN}"
+fi
+docker compose up -d --build
+echo "Health check: docker compose exec afno-sync curl -fsS http://127.0.0.1:3000/v1/health"
+`;
+}
+
+export function generateDockerfile(): string {
+  return `FROM node:22-slim AS base
+RUN apt-get update && apt-get install -y --no-install-recommends python3 make g++ curl && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY package.json ./
+RUN npm install --omit=dev --no-audit --no-fund
+COPY server.mjs ./
+RUN mkdir -p /data && chown -R node:node /app /data
+USER node
+ENV NODE_ENV=production PORT=3000 AFNO_DATA_DIR=/data AFNO_DB_PATH=/data/afno.sqlite
+VOLUME ["/data"]
+EXPOSE 3000
+HEALTHCHECK --interval=30s --timeout=5s --retries=3 CMD curl -fsS http://127.0.0.1:3000/v1/health || exit 1
+CMD ["node", "server.mjs"]
 `;
 }
 

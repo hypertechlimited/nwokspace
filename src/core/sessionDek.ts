@@ -36,6 +36,9 @@ export function getSessionDekFingerprint(): string | null {
 export function wipeSessionDek(): void {
   activeSessionDek = null;
   activeDekFingerprint = null;
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+    window.dispatchEvent(new CustomEvent('afno:vault-locked'));
+  }
 }
 
 /** Best-effort zeroization of transient Uint8Array secret buffers. */

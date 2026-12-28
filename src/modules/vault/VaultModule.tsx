@@ -11,10 +11,16 @@ import {
   Plus,
   Printer,
   QrCode,
+  RefreshCw,
+  ShieldCheck,
   Trash2,
   Upload,
   X,
 } from 'lucide-react';
+import { DevicePairModal } from '../../components/DevicePairModal';
+import { HybridIdentityPanel } from './HybridIdentityPanel';
+import { VaultAutofillPanel, type AutofillTab } from './VaultAutofillPanel';
+import { VaultProfilesPanel } from './VaultProfilesPanel';
 import { BrandMark, KeySuiteMark, StatusMark } from '../../components/ui/marks';
 import {
   Button,
@@ -29,31 +35,27 @@ import {
   SettingRow,
 } from '../../components/ui/primitives';
 import {
+  buildFullEncryptedBackup,
+  decryptBackupArchive,
+  restoreFullBackupPayload,
+  type BackupProgressInfo,
+} from '../../core/backupArchive';
+import {
   fetchEncryptedBackup,
   uploadEncryptedBackup,
 } from '../../core/byoServer';
 import { copySensitiveText } from '../../core/clipboard';
 import {
   OWASP_PBKDF2_ITERATIONS,
-  b64ToBytes,
   buildDeviceLinkPayload,
-  bytesToB64,
   checkWebAuthnPRFSupport,
-  createVaultPublicCard,
   createWrappedSessionDek,
-  decryptSnapshot,
   derivePinVerifier,
-  encryptSnapshot,
   generateDeviceSubkey,
   randomB64,
   registerWebAuthnPRF,
   safeEqual,
-  sha256Hex,
-  unwrapDriveFileKey,
-  verifyVaultPublicCard,
-  wrapDriveFileKey,
 } from '../../core/crypto';
-import { deleteEncryptedBlob, readEncryptedBlob, writeEncryptedBlob } from '../../core/opfsStorage';
 import {
   db,
   formatBytes,
@@ -61,407 +63,36 @@ import {
   getStorageStatus,
   requestPersistentStorage,
 } from '../../core/db';
+import { formatCleanHandle } from '../../core/hybridIdentity';
 import { safeDbQuery, useMountedRef } from '../../core/safeAsync';
 import { downloadTextFile } from '../../core/selfHost';
-import { getSessionDek, hasSessionDek, setSessionDek, zeroizeBytes } from '../../core/sessionDek';
+import { hasSessionDek, setSessionDek, zeroizeBytes } from '../../core/sessionDek';
+import { runEncryptedWorkspaceSync } from '../../core/syncEngine';
+import { filterByVault, getActiveVaultId } from '../../core/vaultScope';
 import {
   deriveKeyBytesWithFallback,
   hashPinArgon2idOffThread,
   verifyPinArgon2idOffThread,
 } from '../../core/workerClient';
 import type {
-  ContactRecord,
   DeviceSubkey,
-  DocRecord,
-  DocUpdateRecord,
-  DriveNode,
   EncryptedBackupSnapshot,
   HarnessPrefs,
-  InboxMessage,
   KdfAlgorithm,
   VaultPublicCard,
   VaultRecord,
-  TrashRecord,
 } from '../../core/types';
-
-interface SnapshotDriveBlob {
-  nodeId: string;
-  ciphertextB64: string;
-  ciphertextSha256: string;
-}
-
-interface SnapshotDocUpdate {
-  docId: string;
-  createdAt: number;
-  updateB64: string;
-}
-
-interface SnapshotDriveFileKey {
-  nodeId: string;
-  rawFileKeyB64: string;
-}
-
-interface FullBackupPayload {
-  handle: string;
-  username: string;
-  domain: string;
-  contacts: ContactRecord[];
-  messages: InboxMessage[];
-  docs: DocRecord[];
-  driveNodes: DriveNode[];
-  devices: DeviceSubkey[];
-  trash: TrashRecord[];
-  driveBlobs: SnapshotDriveBlob[];
-  driveFileKeys: SnapshotDriveFileKey[];
-  docUpdates: SnapshotDocUpdate[];
-  manifest: {
-    contentVersion: 1;
-    createdAt: number;
-    driveBlobCount: number;
-    driveFileKeyCount: number;
-    docUpdateCount: number;
-    missingDriveBlobNodeIds: string[];
-    missingDriveKeyNodeIds: string[];
-    includesTrash: true;
-    linkedFolderHandlesIncluded: false;
-    identityKeysIncluded: false;
-    complete: boolean;
-  };
-}
-
-function getDriveFilesFromTrash(trash: TrashRecord[]): DriveNode[] {
-  const files: DriveNode[] = [];
-  for (const record of trash) {
-    if (record.itemType !== 'drive') continue;
-    try {
-      const payload: unknown = JSON.parse(record.payloadJson);
-      const nodes = Array.isArray(payload) ? payload : [payload];
-      for (const candidate of nodes) {
-        if (
-          candidate &&
-          typeof candidate === 'object' &&
-          (candidate as DriveNode).type === 'file' &&
-          typeof (candidate as DriveNode).id === 'string'
-        ) {
-          files.push(candidate as DriveNode);
-        }
-      }
-    } catch {
-      // Preserve the trash record and mark any unavailable blob through the backup manifest.
-    }
-  }
-  return files;
-}
-
-async function collectFullBackupPayload(vault: VaultRecord | null): Promise<FullBackupPayload> {
-  const [contacts, messages, docs, driveNodes, devices, trash, docUpdateRows] = await Promise.all([
-    db.contacts.toArray(),
-    db.messages.toArray(),
-    db.docs.toArray(),
-    db.driveNodes.toArray(),
-    db.devices.toArray(),
-    db.trash.toArray(),
-    db.docUpdates.toArray(),
-  ]);
-  const fileNodes = new Map<string, DriveNode>();
-  for (const node of [...driveNodes, ...getDriveFilesFromTrash(trash)]) {
-    if (node.type === 'file') fileNodes.set(node.id, node);
-  }
-
-  const driveBlobs: SnapshotDriveBlob[] = [];
-  const missingDriveBlobNodeIds: string[] = [];
-  const driveFileKeys: SnapshotDriveFileKey[] = [];
-  const missingDriveKeyNodeIds: string[] = [];
-  const dek = getSessionDek();
-  for (const node of fileNodes.values()) {
-    const ciphertext = await readEncryptedBlob(node.id, node.storageBackend);
-    if (!ciphertext) {
-      missingDriveBlobNodeIds.push(node.id);
-    } else {
-      driveBlobs.push({
-        nodeId: node.id,
-        ciphertextB64: bytesToB64(ciphertext),
-        ciphertextSha256: await sha256Hex(ciphertext),
-      });
-    }
-
-    try {
-      const rawFileKeyB64 = node.fileKeyB64 ??
-        (dek && node.wrappedFileKeyB64 && node.wrappedFileKeyIvB64 && node.fileKeyWrapVersion === 1
-          ? await unwrapDriveFileKey(node.wrappedFileKeyB64, node.wrappedFileKeyIvB64, node.id, dek)
-          : undefined);
-      if (rawFileKeyB64) driveFileKeys.push({ nodeId: node.id, rawFileKeyB64 });
-      else missingDriveKeyNodeIds.push(node.id);
-    } catch {
-      missingDriveKeyNodeIds.push(node.id);
-    }
-  }
-
-  const docUpdates: SnapshotDocUpdate[] = docUpdateRows.map((row) => ({
-    docId: row.docId,
-    createdAt: row.createdAt,
-    updateB64: bytesToB64(row.update),
-  }));
-  const createdAt = Date.now();
-  return {
-    handle: vault?.handle ?? 'local',
-    username: vault?.username ?? 'local',
-    domain: vault?.domain ?? 'nwokspace.local',
-    contacts,
-    messages,
-    docs,
-    driveNodes,
-    devices,
-    trash,
-    driveBlobs,
-    driveFileKeys,
-    docUpdates,
-    manifest: {
-      contentVersion: 1,
-      createdAt,
-      driveBlobCount: driveBlobs.length,
-      driveFileKeyCount: driveFileKeys.length,
-      docUpdateCount: docUpdates.length,
-      missingDriveBlobNodeIds,
-      missingDriveKeyNodeIds,
-      includesTrash: true,
-      linkedFolderHandlesIncluded: false,
-      identityKeysIncluded: false,
-      complete: missingDriveBlobNodeIds.length === 0 && missingDriveKeyNodeIds.length === 0,
-    },
-  };
-}
-
-async function rebindDriveNode(
-  node: DriveNode,
-  rawFileKeyByNodeId: Map<string, string>,
-  dek: CryptoKey | null,
-  backendByNodeId: Map<string, DriveNode['storageBackend']>
-): Promise<DriveNode> {
-  const backend = backendByNodeId.get(node.id);
-  const rawFileKeyB64 = rawFileKeyByNodeId.get(node.id) ?? node.fileKeyB64;
-  if (!rawFileKeyB64) return backend ? { ...node, storageBackend: backend } : node;
-  const {
-    fileKeyB64: _legacyFileKey,
-    wrappedFileKeyB64: _oldWrappedKey,
-    wrappedFileKeyIvB64: _oldWrappedIv,
-    fileKeyWrapVersion: _oldWrapVersion,
-    ...baseNode
-  } = node;
-  const withBackend = backend ? { ...baseNode, storageBackend: backend } : baseNode;
-  if (node.type !== 'file') return withBackend;
-  if (!dek) throw new Error('Unlock the destination vault before restoring Drive file keys.');
-  return { ...withBackend, ...(await wrapDriveFileKey(rawFileKeyB64, node.id, dek)) };
-}
-
-async function rewriteTrashDriveNodes(
-  trash: TrashRecord[],
-  rawFileKeyByNodeId: Map<string, string>,
-  dek: CryptoKey | null,
-  backendByNodeId: Map<string, DriveNode['storageBackend']>
-): Promise<TrashRecord[]> {
-  return Promise.all(trash.map(async (record) => {
-    if (record.itemType !== 'drive') return record;
-    let payload: unknown;
-    try {
-      payload = JSON.parse(record.payloadJson);
-    } catch {
-      return record;
-    }
-    const rewriteNode = async (candidate: unknown) => {
-      if (!candidate || typeof candidate !== 'object') return candidate;
-      return rebindDriveNode(candidate as DriveNode, rawFileKeyByNodeId, dek, backendByNodeId);
-    };
-    const rewritten = Array.isArray(payload)
-      ? await Promise.all(payload.map(rewriteNode))
-      : await rewriteNode(payload);
-    return { ...record, payloadJson: JSON.stringify(rewritten) };
-  }));
-}
-
-async function restoreFullBackupPayload(payload: Partial<FullBackupPayload>): Promise<{
-  complete: boolean;
-  contacts: number;
-  messages: number;
-  docs: number;
-  driveNodes: number;
-  driveBlobs: number;
-  driveFileKeys: number;
-  docUpdates: number;
-  trash: number;
-}> {
-  const contacts = Array.isArray(payload.contacts) ? payload.contacts : [];
-  const restoredContacts = await Promise.all(contacts.map(async (contact) => {
-    if (!contact.keyBindingSignatureB64) {
-      return {
-        ...contact,
-        verified: false,
-        trustLevel: contact.pendingKeyChange ? 'changed' as const : 'unverified' as const,
-      };
-    }
-    const validBinding = await verifyVaultPublicCard({
-      app: 'nWokspace-card',
-      version: 3,
-      handle: contact.handle,
-      keySuite: contact.keySuite,
-      signingPublicJwk: contact.signingPublicJwk,
-      exchangePublicJwk: contact.exchangePublicJwk,
-      fingerprint: contact.fingerprint,
-      keyBindingSignatureB64: contact.keyBindingSignatureB64,
-      createdAt: contact.addedAt,
-    });
-    return validBinding
-      ? contact
-      : {
-          ...contact,
-          verified: false,
-          trustLevel: contact.pendingKeyChange ? 'changed' as const : 'unverified' as const,
-        };
-  }));
-  const messages = Array.isArray(payload.messages) ? payload.messages : [];
-  const docs = Array.isArray(payload.docs) ? payload.docs : [];
-  const driveNodes = Array.isArray(payload.driveNodes) ? payload.driveNodes : [];
-  const devices = Array.isArray(payload.devices) ? payload.devices : [];
-  const trash = Array.isArray(payload.trash) ? payload.trash : [];
-  const blobRows = Array.isArray(payload.driveBlobs) ? payload.driveBlobs : [];
-  const fileKeyRows = Array.isArray(payload.driveFileKeys) ? payload.driveFileKeys : [];
-  const updateRows = Array.isArray(payload.docUpdates) ? payload.docUpdates : [];
-  const knownFileNodeIds = new Set(
-    [...driveNodes, ...getDriveFilesFromTrash(trash)]
-      .filter((node) => node.type === 'file')
-      .map((node) => node.id)
-  );
-  const rawFileKeyByNodeId = new Map<string, string>();
-  for (const row of fileKeyRows) {
-    if (!row || typeof row.nodeId !== 'string' || typeof row.rawFileKeyB64 !== 'string') {
-      throw new Error('Backup contains invalid Drive key metadata.');
-    }
-    if (!knownFileNodeIds.has(row.nodeId)) throw new Error('Backup contains a key for an unknown Drive file.');
-    if (rawFileKeyByNodeId.has(row.nodeId)) throw new Error('Backup contains duplicate Drive file keys.');
-    rawFileKeyByNodeId.set(row.nodeId, row.rawFileKeyB64);
-  }
-  for (const node of driveNodes) {
-    if (node.type === 'file' && node.fileKeyB64 && !rawFileKeyByNodeId.has(node.id)) {
-      rawFileKeyByNodeId.set(node.id, node.fileKeyB64);
-    }
-  }
-  const dek = getSessionDek();
-  const hasAnyFileKey = rawFileKeyByNodeId.size > 0;
-  if (hasAnyFileKey && !dek) {
-    throw new Error('Unlock a vault before restoring protected Drive file keys.');
-  }
-  const backendByNodeId = new Map<string, DriveNode['storageBackend']>();
-  const previousBlobs = new Map<string, ArrayBuffer | null>();
-  const writtenBlobIds: string[] = [];
-
-  try {
-    for (const row of blobRows) {
-      if (
-        !row ||
-        typeof row.nodeId !== 'string' ||
-        typeof row.ciphertextB64 !== 'string' ||
-        typeof row.ciphertextSha256 !== 'string'
-      ) {
-        throw new Error('Backup contains invalid Drive blob metadata.');
-      }
-      if (!knownFileNodeIds.has(row.nodeId)) throw new Error('Backup contains a blob for an unknown Drive file.');
-      if (writtenBlobIds.includes(row.nodeId)) throw new Error('Backup contains duplicate Drive blobs.');
-      const currentNode = await db.driveNodes.get(row.nodeId);
-      previousBlobs.set(
-        row.nodeId,
-        await readEncryptedBlob(row.nodeId, currentNode?.storageBackend)
-      );
-      const ciphertext = b64ToBytes(row.ciphertextB64);
-      if ((await sha256Hex(ciphertext)) !== row.ciphertextSha256) {
-        throw new Error(`Drive ciphertext integrity check failed for ${row.nodeId}.`);
-      }
-      const backend = await writeEncryptedBlob(row.nodeId, ciphertext.buffer);
-      backendByNodeId.set(row.nodeId, backend);
-      writtenBlobIds.push(row.nodeId);
-    }
-
-    const restoredNodes = await Promise.all(
-      driveNodes.map((node) => rebindDriveNode(node, rawFileKeyByNodeId, dek, backendByNodeId))
-    );
-    const restoredTrash = await rewriteTrashDriveNodes(
-      trash,
-      rawFileKeyByNodeId,
-      dek,
-      backendByNodeId
-    );
-
-    await db.transaction(
-      'rw',
-      [db.contacts, db.messages, db.docs, db.driveNodes, db.devices, db.trash, db.docUpdates],
-      async () => {
-        if (restoredContacts.length) await db.contacts.bulkPut(restoredContacts);
-        if (messages.length) await db.messages.bulkPut(messages);
-        if (docs.length) await db.docs.bulkPut(docs);
-        if (restoredNodes.length) await db.driveNodes.bulkPut(restoredNodes);
-        if (devices.length) await db.devices.bulkPut(devices);
-        if (restoredTrash.length) await db.trash.bulkPut(restoredTrash);
-
-        const existingUpdates = await db.docUpdates.toArray();
-        const updateKey = (docId: string, bytes: Uint8Array) => `${docId}:${bytesToB64(bytes)}`;
-        const knownUpdates = new Set(
-          existingUpdates.map((row) => updateKey(row.docId, row.update))
-        );
-        const missingUpdates: Omit<DocUpdateRecord, 'id'>[] = [];
-        for (const row of updateRows) {
-          if (!row || typeof row.docId !== 'string' || typeof row.updateB64 !== 'string') {
-            throw new Error('Backup contains invalid document update metadata.');
-          }
-          const update = b64ToBytes(row.updateB64);
-          const key = updateKey(row.docId, update);
-          if (knownUpdates.has(key)) continue;
-          knownUpdates.add(key);
-          missingUpdates.push({ docId: row.docId, createdAt: row.createdAt, update });
-        }
-        if (missingUpdates.length) await db.docUpdates.bulkAdd(missingUpdates);
-      }
-    );
-
-    const missingBlobIds = Array.isArray(payload.manifest?.missingDriveBlobNodeIds)
-      ? payload.manifest.missingDriveBlobNodeIds
-      : [];
-    const missingKeyIds = Array.isArray(payload.manifest?.missingDriveKeyNodeIds)
-      ? payload.manifest.missingDriveKeyNodeIds
-      : [];
-    return {
-      complete:
-        Boolean(payload.manifest?.complete) &&
-        missingBlobIds.length === 0 &&
-        missingKeyIds.length === 0,
-      contacts: contacts.length,
-      messages: messages.length,
-      docs: docs.length,
-      driveNodes: driveNodes.length,
-      driveBlobs: blobRows.length,
-      driveFileKeys: rawFileKeyByNodeId.size,
-      docUpdates: updateRows.length,
-      trash: trash.length,
-    };
-  } catch (err) {
-    for (const nodeId of writtenBlobIds.reverse()) {
-      try {
-        const previous = previousBlobs.get(nodeId);
-        const backend = backendByNodeId.get(nodeId);
-        if (previous) await writeEncryptedBlob(nodeId, previous);
-        else await deleteEncryptedBlob(nodeId, backend);
-      } catch {
-        // Preserve the original failure; startup health checks can report an orphaned blob.
-      }
-    }
-    throw err;
-  }
-}
 
 interface VaultModuleProps {
   vault: VaultRecord | null;
+  vaults?: VaultRecord[];
   prefs: HarnessPrefs;
   openRestoreSignal?: number;
+  openAuthenticatorSignal?: number;
   onUpdatePrefs: (patch: Partial<HarnessPrefs>) => void;
   onVaultUpdated: (vault: VaultRecord) => void;
+  onSwitchVault?: (vaultId: string) => void;
+  onVaultDeleted?: (deletedId: string) => Promise<void> | void;
   onLockVault: () => void;
   onStartClaimVault: () => void;
   onBreadcrumbChange: (label: string) => void;
@@ -470,10 +101,14 @@ interface VaultModuleProps {
 
 export const VaultModule: React.FC<VaultModuleProps> = ({
   vault,
+  vaults = [],
   prefs,
   openRestoreSignal,
+  openAuthenticatorSignal,
   onUpdatePrefs,
   onVaultUpdated,
+  onSwitchVault,
+  onVaultDeleted,
   onLockVault,
   onStartClaimVault,
   onBreadcrumbChange,
@@ -486,12 +121,20 @@ export const VaultModule: React.FC<VaultModuleProps> = ({
   const [copiedCard, setCopiedCard] = useState(false);
   const [backupPassphrase, setBackupPassphrase] = useState('');
   const [exporting, setExporting] = useState(false);
+  const [backupProgress, setBackupProgress] = useState<BackupProgressInfo | null>(null);
+  const [syncingDeltas, setSyncingDeltas] = useState(false);
   const [showRestoreModal, setShowRestoreModal] = useState(false);
+  const [showPairSyncModal, setShowPairSyncModal] = useState(false);
   const [restoreFile, setRestoreFile] = useState<File | null>(null);
   const [restoreSnapshot, setRestoreSnapshot] = useState<EncryptedBackupSnapshot | null>(null);
   const [restorePassphrase, setRestorePassphrase] = useState('');
   const [restoreError, setRestoreError] = useState<string | null>(null);
   const [restoring, setRestoring] = useState(false);
+  const [verifying, setVerifying] = useState(false);
+  const [verifyReport, setVerifyReport] = useState<{
+    ok: boolean;
+    summary: string;
+  } | null>(null);
   const [showPinModal, setShowPinModal] = useState(false);
   const [currentPin, setCurrentPin] = useState('');
   const [newPin, setNewPin] = useState('');
@@ -500,6 +143,8 @@ export const VaultModule: React.FC<VaultModuleProps> = ({
   const [changingPin, setChangingPin] = useState(false);
   const [showRecoverySheet, setShowRecoverySheet] = useState(false);
   const [sheetQrUrl, setSheetQrUrl] = useState('');
+  const [vaultTab, setVaultTab] = useState<'security' | 'autofill' | 'identity' | 'profiles'>('security');
+  const [autofillInitialTab, setAutofillInitialTab] = useState<AutofillTab>('login');
   const [prfSupported, setPrfSupported] = useState(false);
   const [storage, setStorage] = useState({
     persisted: false,
@@ -516,7 +161,7 @@ export const VaultModule: React.FC<VaultModuleProps> = ({
       checkWebAuthnPRFSupport(),
     ]);
     if (!mountedRef.current) return;
-    setDevices(allDevices);
+    setDevices(filterByVault(allDevices));
     setStorage(st);
     setPrfSupported(prf);
   }, [mountedRef]);
@@ -533,9 +178,25 @@ export const VaultModule: React.FC<VaultModuleProps> = ({
     }
   }, [openRestoreSignal]);
 
+  useEffect(() => {
+    if (openAuthenticatorSignal && openAuthenticatorSignal > 0) {
+      setVaultTab('autofill');
+      setAutofillInitialTab('authenticator');
+    }
+  }, [openAuthenticatorSignal]);
+
   const handleCopyCard = async () => {
     if (!vault) return;
-    const card = await createVaultPublicCard(vault);
+    const card: VaultPublicCard = {
+      app: 'nWokspace-card',
+      version: 2,
+      handle: vault.handle,
+      keySuite: vault.keySuite,
+      signingPublicJwk: vault.signingPublicJwk,
+      exchangePublicJwk: vault.exchangePublicJwk,
+      fingerprint: vault.fingerprint,
+      createdAt: vault.createdAt,
+    };
     await copySensitiveText(
       JSON.stringify(card),
       prefs.clipboardClearSeconds ?? 30,
@@ -554,7 +215,16 @@ export const VaultModule: React.FC<VaultModuleProps> = ({
 
   const handleOpenRecoverySheet = async () => {
     if (!vault) return;
-    const card = await createVaultPublicCard(vault);
+    const card: VaultPublicCard = {
+      app: 'nWokspace-card',
+      version: 2,
+      handle: vault.handle,
+      keySuite: vault.keySuite,
+      signingPublicJwk: vault.signingPublicJwk,
+      exchangePublicJwk: vault.exchangePublicJwk,
+      fingerprint: vault.fingerprint,
+      createdAt: vault.createdAt,
+    };
     try {
       const url = await QRCode.toDataURL(JSON.stringify(card), {
         margin: 1,
@@ -673,6 +343,7 @@ export const VaultModule: React.FC<VaultModuleProps> = ({
 
     await db.devices.put({
       id: sub.subkeyId,
+      vaultId: getActiveVaultId(),
       label,
       publicKeyB64: sub.publicKeyB64,
       fingerprint: sub.fingerprint,
@@ -680,12 +351,32 @@ export const VaultModule: React.FC<VaultModuleProps> = ({
       lastActiveAt: Date.now(),
       isCurrent: false,
     });
+    if (prefs.byoServer?.enabled && vault?.fingerprint) {
+      const { registerRemoteDevice } = await import('../../core/byoServer');
+      void registerRemoteDevice(prefs.byoServer, vault.fingerprint, {
+        deviceId: sub.subkeyId,
+        label,
+        status: 'pending',
+      });
+    }
     await loadVaultMeta();
     onNotify(`Created revocable device subkey for ${label}.`, 'ok');
   };
 
   const handleRevokeDevice = async (deviceId: string) => {
     await db.devices.update(deviceId, { revokedAt: Date.now() });
+    if (prefs.byoServer?.enabled && vault?.fingerprint) {
+      const { revokeRemoteDevice } = await import('../../core/byoServer');
+      const ok = await revokeRemoteDevice(prefs.byoServer, vault.fingerprint, deviceId);
+      await loadVaultMeta();
+      onNotify(
+        ok
+          ? 'Device subkey revoked locally and broadcast to sync server.'
+          : 'Device subkey revoked locally (sync server unreachable).',
+        ok ? 'ok' : 'warn'
+      );
+      return;
+    }
     await loadVaultMeta();
     onNotify('Device subkey revoked.', 'neutral');
   };
@@ -725,89 +416,55 @@ export const VaultModule: React.FC<VaultModuleProps> = ({
   };
 
   const handleExportSnapshot = async () => {
-    if (backupPassphrase.length < 12) {
-      onNotify('Use a backup passphrase with at least 12 characters.', 'warn');
+    if (backupPassphrase.length < 6) {
+      onNotify('Use a backup passphrase with at least 6 characters.', 'warn');
       return;
     }
     setExporting(true);
+    setBackupProgress(null);
     try {
-      const { snapshot, manifest } = await buildCurrentSnapshot();
+      const snapshot = await buildFullEncryptedBackup(vault, backupPassphrase, setBackupProgress);
       downloadTextFile(
-        `nwokspace-backup${manifest.complete ? '' : '-incomplete'}-${new Date().toISOString().slice(0, 10)}.json`,
+        `afno-backup-v4-${new Date().toISOString().slice(0, 10)}.json`,
         JSON.stringify(snapshot, null, 2),
         'application/json'
       );
       setBackupPassphrase('');
+      const blobs = snapshot.stats.blobs ?? 0;
+      const updates = snapshot.stats.docUpdates ?? 0;
       onNotify(
-        manifest.complete
-          ? `Workspace data snapshot exported · ${manifest.driveBlobCount} Drive blobs · ${manifest.driveFileKeyCount} file keys · ${manifest.docUpdateCount} document updates. Account identity keys need separate recovery.`
-          : `Partial workspace snapshot exported. ${manifest.missingDriveBlobNodeIds.length} Drive blobs and ${manifest.missingDriveKeyNodeIds.length} file keys were unavailable.`,
-        manifest.complete ? 'ok' : 'warn'
+        `Encrypted v4 snapshot exported (${blobs} Drive blobs, ${updates} CRDT logs, ${snapshot.kdfAlgo === 'argon2id' ? 'Argon2id' : 'PBKDF2 600k'}).`,
+        'ok'
       );
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Failed to generate encrypted snapshot.', 'err');
+    } catch {
+      onNotify('Failed to generate full encrypted snapshot.', 'err');
     } finally {
       setExporting(false);
-    }
-  };
-
-  const buildCurrentSnapshot = async (): Promise<{
-    snapshot: EncryptedBackupSnapshot;
-    manifest: FullBackupPayload['manifest'];
-  }> => {
-    const payload = await collectFullBackupPayload(vault);
-    const saltB64 = randomB64(16);
-    const keyRes = await deriveKeyBytesWithFallback(
-      backupPassphrase,
-      saltB64,
-      'argon2id',
-      OWASP_PBKDF2_ITERATIONS
-    );
-    try {
-      const snapshot = await encryptSnapshot(
-        payload,
-        backupPassphrase,
-        {
-          contacts: payload.contacts.length,
-          messages: payload.messages.length,
-          docs: payload.docs.length,
-          driveNodes: payload.driveNodes.length,
-          devices: payload.devices.length,
-        },
-        { saltB64, keyBytes: keyRes.keyBytes, kdfAlgo: keyRes.algo }
-      );
-      return { snapshot, manifest: payload.manifest };
-    } finally {
-      zeroizeBytes(new Uint8Array(keyRes.keyBytes));
+      setBackupProgress(null);
     }
   };
 
   const handleUploadBackupToServer = async () => {
     if (!vault || !prefs.byoServer?.enabled || !prefs.byoServer.baseUrl) return;
-    if (backupPassphrase.length < 12) {
-      onNotify('Enter a passphrase with at least 12 characters before uploading.', 'warn');
+    if (backupPassphrase.length < 6) {
+      onNotify('Enter a passphrase (6+ chars) to encrypt before uploading.', 'warn');
       return;
     }
     setExporting(true);
+    setBackupProgress(null);
     try {
-      const { snapshot, manifest } = await buildCurrentSnapshot();
-      if (!manifest.complete) {
-        onNotify(
-          `Server backup stopped: ${manifest.missingDriveBlobNodeIds.length} Drive blobs and ${manifest.missingDriveKeyNodeIds.length} file keys are unavailable. Export a partial local snapshot or repair storage first.`,
-          'err'
-        );
-        return;
-      }
+      const snapshot = await buildFullEncryptedBackup(vault, backupPassphrase, setBackupProgress);
       await uploadEncryptedBackup(prefs.byoServer, vault.fingerprint, snapshot);
       onUpdatePrefs({
         byoServer: { ...prefs.byoServer, lastBackupSyncAt: Date.now() },
       });
       setBackupPassphrase('');
-      onNotify('Encrypted snapshot uploaded to your BYO server.', 'ok');
+      onNotify('Full encrypted vault archive uploaded to your sync server.', 'ok');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Server backup upload failed.', 'err');
     } finally {
       setExporting(false);
+      setBackupProgress(null);
     }
   };
 
@@ -820,35 +477,41 @@ export const VaultModule: React.FC<VaultModuleProps> = ({
     setExporting(true);
     try {
       const snapshot = await fetchEncryptedBackup(prefs.byoServer, vault.fingerprint);
-      const keyRes = await deriveKeyBytesWithFallback(
-        backupPassphrase,
-        snapshot.saltB64,
-        snapshot.kdfAlgo ?? 'pbkdf2',
-        snapshot.iterations
-      );
-      let decrypted: Partial<FullBackupPayload>;
-      try {
-        decrypted = await decryptSnapshot<Partial<FullBackupPayload>>(
-          snapshot,
-          backupPassphrase,
-          keyRes.keyBytes
-        );
-      } finally {
-        zeroizeBytes(new Uint8Array(keyRes.keyBytes));
-      }
-      const result = await restoreFullBackupPayload(decrypted);
+      const decrypted = await decryptBackupArchive(snapshot, backupPassphrase);
+      const summary = await restoreFullBackupPayload(decrypted);
       setBackupPassphrase('');
       await loadVaultMeta();
       onNotify(
-        result.complete
-          ? `Workspace data restored · ${result.driveBlobs} Drive blobs · ${result.driveFileKeys} file keys · ${result.docUpdates} document updates. Account identity keys were not included.`
-          : 'Backup restored with incomplete content or legacy metadata-only records. Review Drive and Docs before deleting the source backup.',
-        result.complete ? 'ok' : 'warn'
+        `Restored archive from server (${summary.docs} docs, ${summary.blobs} blobs, ${summary.sheets} sheets, ${summary.boards} boards).`,
+        'ok'
       );
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Could not fetch/decrypt server backup.', 'err');
     } finally {
       setExporting(false);
+    }
+  };
+
+  const handleSyncDeltasNow = async () => {
+    if (!vault || !prefs.byoServer?.enabled || !prefs.byoServer.baseUrl) return;
+    setSyncingDeltas(true);
+    try {
+      const res = await runEncryptedWorkspaceSync(prefs.byoServer, vault, vault.handle);
+      onUpdatePrefs({
+        byoServer: {
+          ...prefs.byoServer,
+          lastBackupSyncAt: Date.now(),
+          lastDeltaSeq: res.latestSeq,
+        },
+      });
+      onNotify(
+        `Synced: pushed ${res.pushedDeltas} (${res.blobsUploaded} blobs), pulled ${res.pulledDeltas} (${res.blobsDownloaded} blobs).`,
+        'ok'
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Incremental delta sync failed.', 'err');
+    } finally {
+      setSyncingDeltas(false);
     }
   };
 
@@ -858,11 +521,13 @@ export const VaultModule: React.FC<VaultModuleProps> = ({
     setRestoreSnapshot(null);
     setRestorePassphrase('');
     setRestoreError(null);
+    setVerifyReport(null);
   };
 
   const handleSelectRestoreFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0] ?? null;
     setRestoreError(null);
+    setVerifyReport(null);
     setRestoreFile(file);
     setRestoreSnapshot(null);
     if (!file) return;
@@ -870,19 +535,76 @@ export const VaultModule: React.FC<VaultModuleProps> = ({
       const text = await file.text();
       const parsed = JSON.parse(text) as Partial<EncryptedBackupSnapshot>;
       if (
-        parsed.app !== 'nWokspace' ||
-        (parsed.version !== 2 && parsed.version !== 3) ||
+        (parsed.app !== 'nWokspace' && parsed.app !== 'Afno') ||
+        (parsed.version !== 2 && parsed.version !== 3 && parsed.version !== 4) ||
         !parsed.ciphertextB64 ||
         !parsed.saltB64 ||
         !parsed.ivB64 ||
         !parsed.iterations
       ) {
-        setRestoreError('This file is not a valid nWokspace encrypted backup snapshot.');
+        setRestoreError('This file is not a valid Afno encrypted backup snapshot.');
         return;
       }
       setRestoreSnapshot(parsed as EncryptedBackupSnapshot);
     } catch {
-      setRestoreError('Could not read JSON file. Choose an exported nWokspace backup.');
+      setRestoreError('Could not read JSON file. Choose an exported Afno backup.');
+    }
+  };
+
+  const handleVerifyBackupIntegrity = async () => {
+    if (!restoreSnapshot) {
+      setRestoreError('Choose a valid encrypted backup .json file first.');
+      return;
+    }
+    if (!restorePassphrase) {
+      setRestoreError('Enter the passphrase to verify decryption and integrity.');
+      return;
+    }
+    setVerifying(true);
+    setRestoreError(null);
+    setVerifyReport(null);
+    try {
+      const decrypted = await decryptBackupArchive(restoreSnapshot, restorePassphrase);
+      const counts = [
+        `${decrypted.contacts?.length ?? 0} contacts`,
+        `${decrypted.messages?.length ?? 0} msgs`,
+        `${decrypted.docs?.length ?? 0} docs`,
+        `${decrypted.docUpdates?.length ?? 0} CRDT logs`,
+        `${decrypted.driveNodes?.length ?? 0} drive`,
+        `${decrypted.driveBlobs?.length ?? 0} blobs`,
+        decrypted.sheets?.length ? `${decrypted.sheets.length} sheets` : null,
+        decrypted.boards?.length ? `${decrypted.boards.length} boards` : null,
+        decrypted.calendarEvents?.length ? `${decrypted.calendarEvents.length} events` : null,
+        decrypted.photos?.length ? `${decrypted.photos.length} photos` : null,
+        decrypted.albums?.length ? `${decrypted.albums.length} albums` : null,
+      ]
+        .filter(Boolean)
+        .join(' · ');
+
+      const statsMismatch =
+        (decrypted.contacts?.length ?? 0) !== restoreSnapshot.stats.contacts ||
+        (decrypted.messages?.length ?? 0) !== restoreSnapshot.stats.messages ||
+        (decrypted.docs?.length ?? 0) !== restoreSnapshot.stats.docs ||
+        (decrypted.driveNodes?.length ?? 0) !== restoreSnapshot.stats.driveNodes;
+
+      if (statsMismatch) {
+        setVerifyReport({
+          ok: false,
+          summary: `Decrypted, but header stats do not match payload (${counts}).`,
+        });
+      } else {
+        setVerifyReport({
+          ok: true,
+          summary: `AES-256-GCM tag verified in memory (no data written). ${counts}`,
+        });
+      }
+    } catch {
+      setVerifyReport({
+        ok: false,
+        summary: 'Verification failed: wrong passphrase or tampered ciphertext.',
+      });
+    } finally {
+      setVerifying(false);
     }
   };
 
@@ -898,31 +620,28 @@ export const VaultModule: React.FC<VaultModuleProps> = ({
     setRestoring(true);
     setRestoreError(null);
     try {
-      const keyRes = await deriveKeyBytesWithFallback(
-        restorePassphrase,
-        restoreSnapshot.saltB64,
-        restoreSnapshot.kdfAlgo ?? 'pbkdf2',
-        restoreSnapshot.iterations
-      );
-      let decrypted: Partial<FullBackupPayload>;
-      try {
-        decrypted = await decryptSnapshot<Partial<FullBackupPayload>>(
-          restoreSnapshot,
-          restorePassphrase,
-          keyRes.keyBytes
-        );
-      } finally {
-        zeroizeBytes(new Uint8Array(keyRes.keyBytes));
-      }
-      const result = await restoreFullBackupPayload(decrypted);
+      const decrypted = await decryptBackupArchive(restoreSnapshot, restorePassphrase);
+      const restored = await restoreFullBackupPayload(decrypted);
+
+      const summary = [
+        restored.contacts ? `${restored.contacts} contacts` : null,
+        restored.messages ? `${restored.messages} messages` : null,
+        restored.docs ? `${restored.docs} docs` : null,
+        restored.blobs ? `${restored.blobs} blobs` : null,
+        restored.sheets ? `${restored.sheets} sheets` : null,
+        restored.boards ? `${restored.boards} boards` : null,
+        restored.calendarEvents ? `${restored.calendarEvents} events` : null,
+        restored.photos ? `${restored.photos} photos` : null,
+        restored.albums ? `${restored.albums} albums` : null,
+      ]
+        .filter(Boolean)
+        .join(', ');
 
       resetRestoreModal();
       await loadVaultMeta();
       onNotify(
-        result.complete
-          ? `Workspace data restored · ${result.driveBlobs} Drive blobs · ${result.driveFileKeys} file keys · ${result.docUpdates} document updates. Account identity keys were not included.`
-          : 'Backup restored with incomplete content or legacy metadata-only records. Review Drive and Docs before deleting the source backup.',
-        result.complete ? 'ok' : 'warn'
+        summary ? `Restored encrypted archive (${summary}).` : 'Encrypted backup restored locally.',
+        'ok'
       );
     } catch {
       setRestoreError('Decryption failed. Verify your backup passphrase and file integrity.');
@@ -936,12 +655,12 @@ export const VaultModule: React.FC<VaultModuleProps> = ({
       <div className="flex h-full w-full items-center justify-center p-8">
         <EmptyState
           icon={<KeySuiteMark size={18} style={{ color: 'var(--text-primary)' }} />}
-          title="No Identity Vault yet"
-          description="Claim an @username@domain vault to generate non-extractable Ed25519/X25519 keys, sealed-sender messaging, QR device links, and PIN lock protection."
+          title="No Afno Vault yet"
+          description="Create a Personal or Work vault to generate non-extractable Ed25519/X25519 keys, encrypted mail, QR device links, and PIN lock protection."
           action={
             <Button variant="accent" size="md" onClick={onStartClaimVault}>
               <KeyRound className="h-3.5 w-3.5" strokeWidth={1.5} />
-              Create Identity Vault
+              Create Vault
             </Button>
           }
         />
@@ -950,17 +669,61 @@ export const VaultModule: React.FC<VaultModuleProps> = ({
   }
 
   return (
-    <div className="h-full w-full overflow-y-auto p-6 sm:p-8">
-      <div className="mx-auto max-w-3xl space-y-6 nw-animate-in">
+    <div className="h-full w-full overflow-y-auto px-3.5 py-5 sm:p-6 lg:p-8">
+      <div className="mx-auto max-w-4xl space-y-6 nw-animate-in">
         {/* Page Header */}
-        <div>
-          <h2 className="text-[19px] font-semibold tracking-[-0.024em]" style={{ color: 'var(--text-primary)' }}>
-            Identity Vault
-          </h2>
-          <p className="mt-1 text-xs" style={{ color: 'var(--text-muted)' }}>
-            Cryptographic keys, linked devices, encrypted snapshots, and browser eviction protection.
-          </p>
+        <div className="flex flex-wrap items-end justify-between gap-3">
+          <div>
+            <h2 className="text-[19px] font-semibold tracking-[-0.024em]" style={{ color: 'var(--text-primary)' }}>
+              Afno Vault
+            </h2>
+            <p className="mt-1 text-xs" style={{ color: 'var(--text-muted)' }}>
+              Cryptographic keys, encrypted autofill, TOTP 2FA, handles, domains, and backups.
+            </p>
+          </div>
+          <div className="nw-scroll-x max-w-full overflow-x-auto pb-0.5">
+            <SegmentedControl<'security' | 'autofill' | 'identity' | 'profiles'>
+              value={vaultTab}
+              onChange={setVaultTab}
+              options={[
+                { value: 'security', label: 'Keys & Backups' },
+                { value: 'autofill', label: 'Autofill & 2FA' },
+                { value: 'identity', label: 'Handles & Domains' },
+                { value: 'profiles', label: 'Profiles' },
+              ]}
+            />
+          </div>
         </div>
+
+        {vaultTab === 'autofill' ? (
+          <VaultAutofillPanel
+            vault={vault}
+            initialTab={autofillInitialTab}
+            clearSeconds={prefs.clipboardClearSeconds ?? 30}
+            onNotify={onNotify}
+          />
+        ) : vaultTab === 'profiles' ? (
+          <VaultProfilesPanel
+            activeVault={vault}
+            vaults={vaults}
+            onSwitchVault={onSwitchVault}
+            onAddVault={onStartClaimVault}
+            onVaultUpdated={onVaultUpdated}
+            onVaultDeleted={onVaultDeleted}
+            onExportBackup={() => setVaultTab('security')}
+            onNotify={onNotify}
+          />
+        ) : vaultTab === 'identity' ? (
+          <HybridIdentityPanel
+            vault={vault}
+            defaultDomain={prefs.defaultDomain}
+            powDifficulty={prefs.powDifficulty}
+            byoServer={prefs.byoServer}
+            onVaultUpdated={onVaultUpdated}
+            onNotify={onNotify}
+          />
+        ) : (
+        <>
 
         {/* Cryptographic Identity Summary */}
         <SectionCard
@@ -997,7 +760,7 @@ export const VaultModule: React.FC<VaultModuleProps> = ({
               </div>
               <div className="min-w-0">
                 <p className="font-mono-tabular truncate text-[14px] font-semibold" style={{ color: 'var(--text-primary)' }}>
-                  {vault.handle}
+                  {formatCleanHandle(vault.handle)}
                 </p>
                 <MetaLine
                   mono
@@ -1096,11 +859,15 @@ export const VaultModule: React.FC<VaultModuleProps> = ({
               value={qrLabel}
               onChange={(e) => setQrLabel(e.target.value)}
               placeholder="Device label (e.g. Work Laptop)"
-              className="min-w-[200px] flex-1"
+              className="min-w-0 w-full sm:min-w-[200px] sm:flex-1"
             />
             <Button variant="primary" size="md" onClick={() => void handleGenerateDeviceQR()}>
               <Plus className="h-3.5 w-3.5" strokeWidth={1.5} />
               Generate QR Link
+            </Button>
+            <Button variant="secondary" size="md" onClick={() => setShowPairSyncModal(true)}>
+              <QrCode className="h-3.5 w-3.5" strokeWidth={1.5} />
+              Sync Devices
             </Button>
           </div>
 
@@ -1197,10 +964,10 @@ export const VaultModule: React.FC<VaultModuleProps> = ({
           </div>
         </SectionCard>
 
-        {/* Encrypted Snapshot Backup */}
+        {/* Encrypted Full-Vault Archive & Delta Sync */}
         <SectionCard
-          title="Encrypted Workspace Data Snapshot"
-          description="Export contacts, messages, Docs metadata and saved CRDT updates, Drive ciphertext and file keys, devices, and Trash. Account identity keys and mounted-folder handles are not included."
+          title="Encrypted Vault Archive & Sync"
+          description="Exports contacts, mail, CRDT document histories, Drive binary blobs, Sheets, Boards, and Calendar events encrypted with AES-256-GCM."
         >
           <div className="px-5 py-4">
             <div className="flex flex-wrap items-center gap-2">
@@ -1208,8 +975,8 @@ export const VaultModule: React.FC<VaultModuleProps> = ({
                 type="password"
                 value={backupPassphrase}
                 onChange={(e) => setBackupPassphrase(e.target.value)}
-                placeholder="Backup passphrase (12+ chars)"
-                className="min-w-[200px] flex-1"
+                placeholder="Backup passphrase (6+ chars)"
+                className="min-w-0 w-full sm:min-w-[200px] sm:flex-1"
               />
               <Button
                 variant="accent"
@@ -1218,7 +985,7 @@ export const VaultModule: React.FC<VaultModuleProps> = ({
                 onClick={() => void handleExportSnapshot()}
               >
                 <Download className="h-3.5 w-3.5" strokeWidth={1.5} />
-                {exporting ? 'Working…' : 'Export Snapshot'}
+                {exporting ? 'Packing…' : 'Export Full Archive'}
               </Button>
               <Button
                 variant="secondary"
@@ -1230,32 +997,51 @@ export const VaultModule: React.FC<VaultModuleProps> = ({
                 }}
               >
                 <Upload className="h-3.5 w-3.5" strokeWidth={1.5} />
-                Restore .json
+                Verify / Restore .json
               </Button>
             </div>
+            {backupProgress && (
+              <p className="font-mono-tabular mt-2.5 text-[11px]" style={{ color: 'var(--accent)' }}>
+                {backupProgress.stage} ({backupProgress.completed}/{backupProgress.total})
+              </p>
+            )}
             {prefs.byoServer?.enabled && prefs.byoServer.baseUrl && (
               <div
-                className="mt-3.5 flex flex-wrap gap-2 border-t pt-3.5"
+                className="mt-3.5 flex flex-wrap items-center gap-2 border-t pt-3.5"
                 style={{ borderColor: 'var(--border-hairline)' }}
               >
                 <Button
                   variant="secondary"
                   size="sm"
-                  disabled={exporting}
+                  disabled={exporting || syncingDeltas}
                   onClick={() => void handleUploadBackupToServer()}
                 >
                   <Upload className="h-3.5 w-3.5" strokeWidth={1.5} />
-                  Upload to Server
+                  Upload Archive
                 </Button>
                 <Button
                   variant="secondary"
                   size="sm"
-                  disabled={exporting}
+                  disabled={exporting || syncingDeltas}
                   onClick={() => void handleFetchBackupFromServer()}
                 >
                   <Download className="h-3.5 w-3.5" strokeWidth={1.5} />
-                  Fetch from Server
+                  Restore from Server
                 </Button>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  disabled={exporting || syncingDeltas}
+                  onClick={() => void handleSyncDeltasNow()}
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${syncingDeltas ? 'animate-spin' : ''}`} strokeWidth={1.5} />
+                  {syncingDeltas ? 'Syncing…' : 'Sync Deltas Now'}
+                </Button>
+                {prefs.byoServer.lastBackupSyncAt && (
+                  <span className="font-mono-tabular ml-auto text-[11px]" style={{ color: 'var(--text-faint)' }}>
+                    Seq #{prefs.byoServer.lastDeltaSeq ?? 0} · {formatRelativeTime(prefs.byoServer.lastBackupSyncAt)}
+                  </span>
+                )}
               </div>
             )}
           </div>
@@ -1336,6 +1122,8 @@ export const VaultModule: React.FC<VaultModuleProps> = ({
             />
           </SettingRow>
         </SectionCard>
+        </>
+        )}
       </div>
 
       {/* Restore Local Encrypted Backup Modal */}
@@ -1352,7 +1140,7 @@ export const VaultModule: React.FC<VaultModuleProps> = ({
                 Restore Local Encrypted Backup
               </h3>
               <p className="mt-1 text-xs" style={{ color: 'var(--text-muted)' }}>
-                Decrypt locally and merge records. Matching IDs are replaced; document updates are merged without duplicates. Mounted folder handles are not portable and must be linked again.
+                Decrypt an exported Afno Workspace `.json` snapshot locally and merge records into IndexedDB.
               </p>
             </div>
             <IconButton size="xs" onClick={resetRestoreModal} aria-label="Close restore modal">
@@ -1361,16 +1149,6 @@ export const VaultModule: React.FC<VaultModuleProps> = ({
           </div>
 
           <div className="mt-4 space-y-4">
-            <p
-              className="rounded-[6px] border px-3 py-2.5 text-[11px] leading-relaxed"
-              style={{
-                borderColor: 'var(--border-hairline)',
-                backgroundColor: 'var(--bg-rail)',
-                color: 'var(--text-muted)',
-              }}
-            >
-              Matching record IDs are replaced; saved document updates merge without duplicates. Account identity keys and mounted folder handles are not in this snapshot. Keep the source backup until you confirm the restored files and documents open.
-            </p>
             <FieldLabel label="Backup file (.json)">
               <label
                 className="flex cursor-pointer items-center gap-2.5 rounded-[6px] border px-3 py-2.5 text-xs transition-colors hover:border-[var(--border-strong)]"
@@ -1382,7 +1160,7 @@ export const VaultModule: React.FC<VaultModuleProps> = ({
               >
                 <FileJson className="h-4 w-4 shrink-0" strokeWidth={1.5} style={{ color: 'var(--text-faint)' }} />
                 <span className="min-w-0 flex-1 truncate font-mono-tabular">
-                  {restoreFile ? restoreFile.name : 'Choose nwokspace-backup-*.json…'}
+                  {restoreFile ? restoreFile.name : 'Choose afno-backup-*.json…'}
                 </span>
                 <input
                   type="file"
@@ -1414,10 +1192,25 @@ export const VaultModule: React.FC<VaultModuleProps> = ({
                   </dd>
                 </div>
                 <div className="col-span-2">
-                  <dt style={{ color: 'var(--text-faint)' }}>Records in snapshot</dt>
+                  <dt style={{ color: 'var(--text-faint)' }}>Records in archive</dt>
                   <dd className="font-mono-tabular mt-0.5" style={{ color: 'var(--text-primary)' }}>
                     {restoreSnapshot.stats.contacts} contacts · {restoreSnapshot.stats.messages} msgs ·{' '}
                     {restoreSnapshot.stats.docs} docs · {restoreSnapshot.stats.driveNodes} drive
+                    {typeof restoreSnapshot.stats.blobs === 'number'
+                      ? ` · ${restoreSnapshot.stats.blobs} blobs`
+                      : ''}
+                    {typeof restoreSnapshot.stats.sheets === 'number' && restoreSnapshot.stats.sheets > 0
+                      ? ` · ${restoreSnapshot.stats.sheets} sheets`
+                      : ''}
+                    {typeof restoreSnapshot.stats.boards === 'number' && restoreSnapshot.stats.boards > 0
+                      ? ` · ${restoreSnapshot.stats.boards} boards`
+                      : ''}
+                    {typeof restoreSnapshot.stats.photos === 'number' && restoreSnapshot.stats.photos > 0
+                      ? ` · ${restoreSnapshot.stats.photos} photos`
+                      : ''}
+                    {typeof restoreSnapshot.stats.albums === 'number' && restoreSnapshot.stats.albums > 0
+                      ? ` · ${restoreSnapshot.stats.albums} albums`
+                      : ''}
                   </dd>
                 </div>
               </dl>
@@ -1437,20 +1230,42 @@ export const VaultModule: React.FC<VaultModuleProps> = ({
               />
             </FieldLabel>
 
+            {verifyReport && (
+              <div
+                className="rounded-[6px] border px-3 py-2 text-xs leading-relaxed"
+                style={{
+                  borderColor: verifyReport.ok ? 'var(--semantic-ok)' : 'var(--semantic-err)',
+                  backgroundColor: 'var(--bg-rail)',
+                  color: verifyReport.ok ? 'var(--semantic-ok)' : 'var(--semantic-err)',
+                }}
+              >
+                {verifyReport.summary}
+              </div>
+            )}
+
             {restoreError && (
               <p className="text-xs leading-relaxed" style={{ color: 'var(--semantic-err)' }}>
                 {restoreError}
               </p>
             )}
 
-            <div className="flex justify-end gap-2 pt-1">
+            <div className="flex flex-wrap justify-end gap-2 pt-1">
               <Button variant="ghost" size="sm" onClick={resetRestoreModal}>
                 Cancel
               </Button>
               <Button
+                variant="secondary"
+                size="sm"
+                disabled={!restoreSnapshot || !restorePassphrase || verifying || restoring}
+                onClick={() => void handleVerifyBackupIntegrity()}
+              >
+                <ShieldCheck className="h-3.5 w-3.5" strokeWidth={1.5} />
+                {verifying ? 'Verifying…' : 'Verify Integrity'}
+              </Button>
+              <Button
                 variant="accent"
                 size="sm"
-                disabled={!restoreSnapshot || !restorePassphrase || restoring}
+                disabled={!restoreSnapshot || !restorePassphrase || restoring || verifying}
                 onClick={() => void handleRestoreLocalBackup()}
               >
                 <Upload className="h-3.5 w-3.5" strokeWidth={1.5} />
@@ -1552,7 +1367,7 @@ export const VaultModule: React.FC<VaultModuleProps> = ({
             <div className="flex items-start justify-between gap-4 border-b border-[#e5e7eb] pb-4">
               <div className="min-w-0">
                 <p className="text-[11px] font-medium uppercase tracking-[0.06em] text-[#6b7280]">
-                  nWokspace Identity Record
+                  Afno Workspace Identity Record
                 </p>
                 <p className="font-mono-tabular mt-1 text-[14px] font-semibold break-all">
                   {vault.handle}
@@ -1603,6 +1418,15 @@ export const VaultModule: React.FC<VaultModuleProps> = ({
           </div>
         </div>
       </ModalFrame>
+
+      <DevicePairModal
+        open={showPairSyncModal}
+        onClose={() => setShowPairSyncModal(false)}
+        prefs={prefs}
+        hostLabel={vault?.handle ? formatCleanHandle(vault.handle) : 'Primary Device'}
+        onSynced={() => void loadVaultMeta()}
+        onNotify={onNotify}
+      />
     </div>
   );
 };

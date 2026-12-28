@@ -1,7 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
+  Blocks,
+  Calendar,
   Camera,
   Clock,
+  Columns3,
   CornerDownLeft,
   Download,
   File,
@@ -12,6 +16,7 @@ import {
   HardDrive,
   HelpCircle,
   Home,
+  Image,
   Inbox,
   KeyRound,
   Lock,
@@ -23,19 +28,29 @@ import {
   Search,
   Settings,
   Sun,
+  Table2,
   Trash2,
   Upload,
   Users,
+  Video,
+  Wallet,
+  Zap,
 } from 'lucide-react';
 import { db } from '../core/db';
+import { filterByVault } from '../core/vaultScope';
+import { searchFullTextContent } from '../core/fullTextSearch';
 import { getRecentItems, type RecentItemEntry } from '../core/recentItems';
 import type {
+  BoardRecord,
+  CalendarEventRecord,
   ContactRecord,
   DensityMode,
   DocRecord,
   DriveNode,
   InboxMessage,
+  SheetRecord,
   ThemeMode,
+  WorkspaceMode,
   WorkspaceModule,
 } from '../core/types';
 import { Keycap, ModalFrame, Shortcut } from './ui/primitives';
@@ -55,10 +70,14 @@ interface CommandPaletteProps {
   open: boolean;
   onClose: () => void;
   hasVault: boolean;
+  harnessEnabled?: boolean;
   theme: ThemeMode;
   density: DensityMode;
   onNavigate: (mod: WorkspaceModule) => void;
+  onOpenPlugins?: () => void;
   onOpenDoc: (docId: string) => void;
+  onOpenSheet?: (sheetId: string) => void;
+  onOpenBoard?: (boardId: string) => void;
   onOpenDriveNode: (nodeId: string, parentId: string | null) => void;
   onOpenContact: (contactId: string) => void;
   onOpenThread: (peerHandle: string) => void;
@@ -72,16 +91,22 @@ interface CommandPaletteProps {
   onLockVault: () => void;
   onExportBackup: () => void;
   onOpenHelp: () => void;
+  activeMode?: WorkspaceMode;
+  onSwitchMode?: (mode: WorkspaceMode) => void;
 }
 
 export const CommandPalette: React.FC<CommandPaletteProps> = ({
   open,
   onClose,
   hasVault,
+  harnessEnabled = false,
   theme,
   density,
   onNavigate,
+  onOpenPlugins,
   onOpenDoc,
+  onOpenSheet,
+  onOpenBoard,
   onOpenDriveNode,
   onOpenContact,
   onOpenThread,
@@ -95,6 +120,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onLockVault,
   onExportBackup,
   onOpenHelp,
+  activeMode,
+  onSwitchMode,
 }) => {
   const [query, setQuery] = useState('');
   const [selectedIndex, setSelectedIndex] = useState(0);
@@ -104,6 +131,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
 
   // Live IndexedDB snapshot for instant universal search
   const [docs, setDocs] = useState<DocRecord[]>([]);
+  const [sheets, setSheets] = useState<SheetRecord[]>([]);
+  const [boards, setBoards] = useState<BoardRecord[]>([]);
+  const [calendarEvents, setCalendarEvents] = useState<CalendarEventRecord[]>([]);
   const [contacts, setContacts] = useState<ContactRecord[]>([]);
   const [driveNodes, setDriveNodes] = useState<DriveNode[]>([]);
   const [threads, setThreads] = useState<InboxMessage[]>([]);
@@ -119,12 +149,25 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     window.setTimeout(() => inputRef.current?.focus(), 10);
 
     void Promise.all([
-      db.docs.orderBy('updatedAt').reverse().limit(40).toArray(),
+      db.docs.orderBy('updatedAt').reverse().toArray(),
+      db.sheets.orderBy('updatedAt').reverse().toArray(),
+      db.boards.orderBy('updatedAt').reverse().toArray(),
+      db.calendarEvents.toArray(),
       db.contacts.toArray(),
-      db.driveNodes.orderBy('updatedAt').reverse().limit(60).toArray(),
-      db.messages.orderBy('timestamp').reverse().limit(80).toArray(),
-    ]).then(([d, c, f, msgs]) => {
+      db.driveNodes.orderBy('updatedAt').reverse().toArray(),
+      db.messages.orderBy('timestamp').reverse().toArray(),
+    ]).then(([rawD, rawS, rawB, rawCal, rawC, rawF, rawMsgs]) => {
+      const d = filterByVault(rawD).slice(0, 40);
+      const s = filterByVault(rawS).slice(0, 30);
+      const b = filterByVault(rawB).slice(0, 30);
+      const cal = filterByVault(rawCal).slice(0, 40);
+      const c = filterByVault(rawC);
+      const f = filterByVault(rawF).slice(0, 60);
+      const msgs = filterByVault(rawMsgs).slice(0, 80);
       setDocs(d);
+      setSheets(s);
+      setBoards(b);
+      setCalendarEvents(cal);
       setContacts(c);
       setDriveNodes(f);
       // Deduplicate latest message per peerHandle
@@ -176,7 +219,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       },
       {
         id: 'nav-inbox',
-        label: 'Go to Inbox',
+        label: 'Go to Afno Mail',
         group: 'Navigation',
         shortcutKeys: ['G', 'I'],
         icon: <Inbox className="h-[15px] w-[15px]" strokeWidth={1.5} />,
@@ -189,6 +232,30 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         shortcutKeys: ['G', 'D'],
         icon: <FileText className="h-[15px] w-[15px]" strokeWidth={1.5} />,
         run: () => onNavigate('docs'),
+      },
+      {
+        id: 'nav-sheets',
+        label: 'Go to Afno Sheets',
+        group: 'Navigation',
+        shortcutKeys: ['G', 'X'],
+        icon: <Table2 className="h-[15px] w-[15px]" strokeWidth={1.5} />,
+        run: () => onNavigate('sheets'),
+      },
+      {
+        id: 'nav-boards',
+        label: 'Go to Afno Boards',
+        group: 'Navigation',
+        shortcutKeys: ['G', 'B'],
+        icon: <Columns3 className="h-[15px] w-[15px]" strokeWidth={1.5} />,
+        run: () => onNavigate('boards'),
+      },
+      {
+        id: 'nav-talk',
+        label: 'Go to Afno Talk',
+        group: 'Navigation',
+        shortcutKeys: ['G', 'K'],
+        icon: <Video className="h-[15px] w-[15px]" strokeWidth={1.5} />,
+        run: () => onNavigate('talk'),
       },
       {
         id: 'nav-drive',
@@ -205,6 +272,14 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         shortcutKeys: ['G', 'H'],
         icon: <Home className="h-[15px] w-[15px]" strokeWidth={1.5} />,
         run: () => onNavigate('home'),
+      },
+      {
+        id: 'nav-photos',
+        label: 'Go to Afno Photos & Memories',
+        group: 'Navigation',
+        shortcutKeys: ['G', 'P'],
+        icon: <Image className="h-[15px] w-[15px]" strokeWidth={1.5} />,
+        run: () => onNavigate('photos'),
       },
       {
         id: 'nav-capture',
@@ -231,12 +306,36 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         run: () => onNavigate('trash'),
       },
       {
+        id: 'nav-activity',
+        label: 'Go to Activity & Audit Feed',
+        group: 'Navigation',
+        shortcutKeys: ['G', 'Y'],
+        icon: <Activity className="h-[15px] w-[15px]" strokeWidth={1.5} />,
+        run: () => onNavigate('activity'),
+      },
+      {
         id: 'nav-vault',
-        label: 'Go to Identity Vault',
+        label: 'Go to Afno Vault',
         group: 'Navigation',
         shortcutKeys: ['G', 'V'],
         icon: <KeyRound className="h-[15px] w-[15px]" strokeWidth={1.5} />,
         run: () => onNavigate('vault'),
+      },
+      {
+        id: 'nav-wallet',
+        label: 'Go to Afno Wallet',
+        group: 'Navigation',
+        shortcutKeys: ['G', 'W'],
+        icon: <Wallet className="h-[15px] w-[15px]" strokeWidth={1.5} />,
+        run: () => onNavigate('wallet'),
+      },
+      {
+        id: 'nav-calendar',
+        label: 'Go to Calendar',
+        group: 'Navigation',
+        shortcutKeys: ['G', 'L'],
+        icon: <Calendar className="h-[15px] w-[15px]" strokeWidth={1.5} />,
+        run: () => onNavigate('calendar'),
       },
       {
         id: 'nav-settings',
@@ -246,6 +345,29 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         icon: <Settings className="h-[15px] w-[15px]" strokeWidth={1.5} />,
         run: () => onNavigate('settings'),
       },
+      ...(harnessEnabled
+        ? [
+            {
+              id: 'nav-harness',
+              label: 'Go to Harness (Plugin)',
+              group: 'Plugins',
+              shortcutKeys: ['G', 'A'],
+              icon: <Zap className="h-[15px] w-[15px]" strokeWidth={1.5} />,
+              run: () => onNavigate('harness'),
+            },
+          ]
+        : []),
+      ...(onOpenPlugins
+        ? [
+            {
+              id: 'act-plugins',
+              label: 'Manage Plugins & Extensions',
+              group: 'Plugins',
+              icon: <Blocks className="h-[15px] w-[15px]" strokeWidth={1.5} />,
+              run: onOpenPlugins,
+            },
+          ]
+        : []),
       {
         id: 'act-focus',
         label: 'Toggle Focus Mode',
@@ -261,6 +383,18 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         icon: <Rows3 className="h-[15px] w-[15px]" strokeWidth={1.5} />,
         run: onToggleDensity,
       },
+      ...(onSwitchMode
+        ? [
+            {
+              id: 'act-mode-toggle',
+              label: `Switch to ${activeMode === 'work' ? 'Self' : 'Work'} Mode`,
+              group: 'Workspace',
+              shortcutKeys: ['Ctrl', 'Shift', 'M'],
+              icon: <Rows3 className="h-[15px] w-[15px]" strokeWidth={1.5} />,
+              run: () => onSwitchMode(activeMode === 'work' ? 'self' : 'work'),
+            },
+          ]
+        : []),
       {
         id: 'theme-dark',
         label: `Theme: Obsidian Dark${theme === 'dark' ? ' (active)' : ''}`,
@@ -324,9 +458,11 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     return items;
   }, [
     hasVault,
+    harnessEnabled,
     density,
     theme,
     onNavigate,
+    onOpenPlugins,
     onNewDoc,
     onNewFolder,
     onComposeMessage,
@@ -337,6 +473,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     onExportBackup,
     onLockVault,
     onOpenHelp,
+    activeMode,
+    onSwitchMode,
   ]);
 
   const recentActions = useMemo<PaletteAction[]>(() => {
@@ -380,20 +518,103 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       .filter(
         (d) =>
           (d.title || '').toLowerCase().includes(q) ||
-          (d.previewText || '').toLowerCase().includes(q)
+          (!d.lockMeta && (d.previewText || '').toLowerCase().includes(q))
       )
       .slice(0, 5)
       .map((d) => ({
         id: `doc-${d.id}`,
         label: d.title || 'Untitled Document',
-        subtitle: d.pinned ? 'Pinned doc' : 'Doc',
+        subtitle: d.lockMeta ? 'Locked Document' : d.pinned ? 'Pinned doc' : 'Doc',
         group: 'Docs',
-        icon: d.pinned ? (
+        icon: d.lockMeta ? (
+          <Lock className="h-[15px] w-[15px]" strokeWidth={1.5} />
+        ) : d.pinned ? (
           <Pin className="h-[15px] w-[15px]" strokeWidth={1.5} />
         ) : (
           <FileText className="h-[15px] w-[15px]" strokeWidth={1.5} />
         ),
         run: () => onOpenDoc(d.id),
+      }));
+
+    const ftHits = searchFullTextContent(q, docs, threads, 12, {
+      sheets,
+      boards,
+      calendarEvents,
+    });
+    const seenDocIds = new Set(matchedDocs.map((m) => m.id));
+    for (const hit of ftHits) {
+      if (hit.kind === 'doc' && hit.docId && !seenDocIds.has(`doc-${hit.docId}`)) {
+        matchedDocs.push({
+          id: hit.id,
+          label: hit.title,
+          subtitle: hit.snippet,
+          group: 'Docs',
+          icon: <FileText className="h-[15px] w-[15px]" strokeWidth={1.5} />,
+          run: () => onOpenDoc(hit.docId!),
+        });
+      }
+    }
+
+    const matchedSheets: PaletteAction[] = sheets
+      .filter((s) => s.title.toLowerCase().includes(q))
+      .slice(0, 4)
+      .map((s) => ({
+        id: `sheet-${s.id}`,
+        label: s.title || 'Untitled Sheet',
+        subtitle: `${Object.keys(s.cells).length} populated cells`,
+        group: 'Sheets',
+        icon: <Table2 className="h-[15px] w-[15px]" strokeWidth={1.5} />,
+        run: () => (onOpenSheet ? onOpenSheet(s.id) : onNavigate('sheets')),
+      }));
+    const seenSheetIds = new Set(matchedSheets.map((m) => m.id));
+    for (const hit of ftHits) {
+      if (hit.kind === 'sheet' && hit.resourceId && !seenSheetIds.has(`sheet-${hit.resourceId}`)) {
+        matchedSheets.push({
+          id: hit.id,
+          label: hit.title,
+          subtitle: hit.snippet,
+          group: 'Sheets',
+          icon: <Table2 className="h-[15px] w-[15px]" strokeWidth={1.5} />,
+          run: () => (onOpenSheet ? onOpenSheet(hit.resourceId!) : onNavigate('sheets')),
+        });
+      }
+    }
+
+    const matchedBoards: PaletteAction[] = boards
+      .filter((b) => b.title.toLowerCase().includes(q))
+      .slice(0, 4)
+      .map((b) => ({
+        id: `board-${b.id}`,
+        label: b.title || 'Kanban Board',
+        subtitle: `${b.cards.length} cards`,
+        group: 'Boards',
+        icon: <Columns3 className="h-[15px] w-[15px]" strokeWidth={1.5} />,
+        run: () => (onOpenBoard ? onOpenBoard(b.id) : onNavigate('boards')),
+      }));
+    const seenBoardIds = new Set(matchedBoards.map((m) => m.id));
+    for (const hit of ftHits) {
+      if (hit.kind === 'board' && hit.resourceId && !seenBoardIds.has(`board-${hit.resourceId}`)) {
+        matchedBoards.push({
+          id: hit.id,
+          label: hit.title,
+          subtitle: hit.snippet,
+          group: 'Boards',
+          icon: <Columns3 className="h-[15px] w-[15px]" strokeWidth={1.5} />,
+          run: () => (onOpenBoard ? onOpenBoard(hit.resourceId!) : onNavigate('boards')),
+        });
+      }
+    }
+
+    const matchedCalendar: PaletteAction[] = ftHits
+      .filter((h) => h.kind === 'calendar')
+      .slice(0, 4)
+      .map((h) => ({
+        id: h.id,
+        label: h.title,
+        subtitle: h.snippet,
+        group: 'Calendar',
+        icon: <Calendar className="h-[15px] w-[15px]" strokeWidth={1.5} />,
+        run: () => onNavigate('calendar'),
       }));
 
     const matchedContacts: PaletteAction[] = contacts
@@ -441,7 +662,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       .map((t) => ({
         id: `thr-${t.peerHandle}`,
         label: t.peerHandle,
-        subtitle: t.subject || t.body.slice(0, 48),
+        subtitle: t.subject || t.body.slice(0, 64),
         group: 'Inbox',
         icon: <Inbox className="h-[15px] w-[15px]" strokeWidth={1.5} />,
         run: () => onOpenThread(t.peerHandle),
@@ -453,6 +674,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
 
     return [
       ...matchedDocs,
+      ...matchedSheets,
+      ...matchedBoards,
+      ...matchedCalendar,
       ...matchedContacts,
       ...matchedDrive,
       ...matchedThreads,
@@ -463,10 +687,16 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     recentActions,
     baseActions,
     docs,
+    sheets,
+    boards,
+    calendarEvents,
     contacts,
     driveNodes,
     threads,
+    onNavigate,
     onOpenDoc,
+    onOpenSheet,
+    onOpenBoard,
     onOpenContact,
     onOpenDriveNode,
     onOpenThread,
@@ -623,7 +853,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
             <span>Chord nav</span>
           </span>
         </div>
-        <span className="font-mono-tabular">nWokspace</span>
+        <span className="font-mono-tabular">Afno</span>
       </div>
     </ModalFrame>
   );

@@ -1,6 +1,6 @@
 /**
  * @file crypto.ts
- * @description Production Web Crypto engine for nWokspace.
+ * @description Production Web Crypto engine for Afno Workspace.
  *
  * Security invariants:
  * - Identity private keys are generated with `extractable: false` so scripts
@@ -19,9 +19,9 @@ import type {
   EncryptedDocSnapshot,
   KdfAlgorithm,
   KeySuite,
+  MessageAttachmentRef,
   SealedEnvelope,
   VaultPublicCard,
-  VaultRecord,
 } from './types';
 import { zeroizeBytes } from './sessionDek';
 
@@ -48,139 +48,6 @@ export function b64ToBytes(b64: string): Uint8Array<ArrayBuffer> {
     bytes[i] = binary.charCodeAt(i);
   }
   return bytes;
-}
-
-export interface WrappedContentKey {
-  wrappedFileKeyB64: string;
-  wrappedFileKeyIvB64: string;
-  fileKeyWrapVersion: 1;
-}
-
-/** Wraps a file content key under the unlocked vault DEK with node-bound AAD. */
-export async function wrapDriveFileKey(
-  fileKeyB64: string,
-  nodeId: string,
-  dek: CryptoKey
-): Promise<WrappedContentKey> {
-  const rawKey = b64ToBytes(fileKeyB64);
-  const iv = crypto.getRandomValues(new Uint8Array(new ArrayBuffer(12)));
-  try {
-    const wrapped = await crypto.subtle.encrypt(
-      {
-        name: 'AES-GCM',
-        iv,
-        additionalData: encoder.encode(`nwokspace-drive-file-key-v1|${nodeId}`),
-      },
-      dek,
-      rawKey
-    );
-    return {
-      wrappedFileKeyB64: bytesToB64(wrapped),
-      wrappedFileKeyIvB64: bytesToB64(iv),
-      fileKeyWrapVersion: 1,
-    };
-  } finally {
-    zeroizeBytes(rawKey);
-  }
-}
-
-/** Unwraps a Drive content key only into short-lived bytes for the file worker. */
-export async function unwrapDriveFileKey(
-  wrappedFileKeyB64: string,
-  wrappedFileKeyIvB64: string,
-  nodeId: string,
-  dek: CryptoKey
-): Promise<string> {
-  const rawKey = new Uint8Array(
-    await crypto.subtle.decrypt(
-      {
-        name: 'AES-GCM',
-        iv: b64ToBytes(wrappedFileKeyIvB64),
-        additionalData: encoder.encode(`nwokspace-drive-file-key-v1|${nodeId}`),
-      },
-      dek,
-      b64ToBytes(wrappedFileKeyB64)
-    )
-  );
-  try {
-    return bytesToB64(rawKey);
-  } finally {
-    zeroizeBytes(rawKey);
-  }
-}
-
-export interface EncryptedDocSyncFrame {
-  version: 1;
-  docId: string;
-  roomId: string;
-  epoch: number;
-  kind: 'sync' | 'awareness';
-  ivB64: string;
-  ciphertextB64: string;
-}
-
-export async function importDocEpochKey(epochKeyB64: string): Promise<CryptoKey> {
-  return crypto.subtle.importKey(
-    'raw',
-    b64ToBytes(epochKeyB64),
-    { name: 'AES-GCM' },
-    false,
-    ['encrypt', 'decrypt']
-  );
-}
-
-/** Encrypts Yjs sync/awareness bytes under the doc epoch, binding routing metadata as AAD. */
-export async function encryptDocSyncFrame(
-  data: Uint8Array<ArrayBuffer>,
-  key: CryptoKey,
-  docId: string,
-  roomId: string,
-  epoch: number,
-  kind: EncryptedDocSyncFrame['kind']
-): Promise<EncryptedDocSyncFrame> {
-  const iv = crypto.getRandomValues(new Uint8Array(new ArrayBuffer(12)));
-  const aad = encoder.encode(`nwokspace-doc-frame-v1|${docId}|${roomId}|${epoch}|${kind}`);
-  const ciphertext = await crypto.subtle.encrypt(
-    { name: 'AES-GCM', iv, additionalData: aad },
-    key,
-    data
-  );
-  return {
-    version: 1,
-    docId,
-    roomId,
-    epoch,
-    kind,
-    ivB64: bytesToB64(iv),
-    ciphertextB64: bytesToB64(ciphertext),
-  };
-}
-
-export async function decryptDocSyncFrame(
-  frame: EncryptedDocSyncFrame,
-  key: CryptoKey,
-  docId: string,
-  roomId: string,
-  epoch: number,
-  kind: EncryptedDocSyncFrame['kind']
-): Promise<Uint8Array<ArrayBuffer>> {
-  if (
-    frame.version !== 1 ||
-    frame.docId !== docId ||
-    frame.roomId !== roomId ||
-    frame.epoch !== epoch ||
-    frame.kind !== kind
-  ) {
-    throw new Error('Document frame is not for the active room epoch.');
-  }
-  const aad = encoder.encode(`nwokspace-doc-frame-v1|${docId}|${roomId}|${epoch}|${kind}`);
-  return new Uint8Array(
-    await crypto.subtle.decrypt(
-      { name: 'AES-GCM', iv: b64ToBytes(frame.ivB64), additionalData: aad },
-      key,
-      b64ToBytes(frame.ciphertextB64)
-    )
-  );
 }
 
 export function bytesToHex(bytes: Uint8Array | ArrayBuffer): string {
@@ -497,86 +364,6 @@ async function verifyBytes(
   return crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, publicKey, sig, payload);
 }
 
-function canonicalPublicJwk(jwk: JsonWebKey): Record<string, string | undefined> {
-  return { kty: jwk.kty, crv: jwk.crv, x: jwk.x, y: jwk.y };
-}
-
-function publicCardBindingBytes(card: Pick<
-  VaultPublicCard,
-  'handle' | 'keySuite' | 'signingPublicJwk' | 'exchangePublicJwk' | 'fingerprint'
->): Uint8Array<ArrayBuffer> {
-  return encoder.encode(
-    `nWokspace-public-card-v3|${JSON.stringify({
-      handle: card.handle,
-      keySuite: card.keySuite,
-      signingPublicJwk: canonicalPublicJwk(card.signingPublicJwk),
-      exchangePublicJwk: canonicalPublicJwk(card.exchangePublicJwk),
-      fingerprint: card.fingerprint,
-    })}`
-  );
-}
-
-/** Creates a public card that cryptographically binds the exchange key to the signing identity. */
-export async function createVaultPublicCard(vault: VaultRecord): Promise<VaultPublicCard> {
-  const unsigned = {
-    app: 'nWokspace-card' as const,
-    version: 3 as const,
-    handle: vault.handle,
-    keySuite: vault.keySuite,
-    signingPublicJwk: vault.signingPublicJwk,
-    exchangePublicJwk: vault.exchangePublicJwk,
-    fingerprint: vault.fingerprint,
-    createdAt: vault.createdAt,
-  };
-  const keyBindingSignatureB64 = await signBytes(
-    vault.signingKeyPair.privateKey,
-    vault.keySuite,
-    publicCardBindingBytes(unsigned)
-  );
-  return { ...unsigned, keyBindingSignatureB64 };
-}
-
-/** Verifies both the visible signing fingerprint and the signed exchange-key binding. */
-export async function verifyVaultPublicCard(card: VaultPublicCard): Promise<boolean> {
-  try {
-    if (card.app !== 'nWokspace-card' || card.version !== 3 || !card.keyBindingSignatureB64) {
-      return false;
-    }
-    const privateJwkFields = ['d', 'k', 'p', 'q', 'dp', 'dq', 'qi', 'oth'];
-    const hasPrivateFields = (jwk: JsonWebKey) =>
-      privateJwkFields.some((field) => Object.prototype.hasOwnProperty.call(jwk, field));
-    if (
-      hasPrivateFields(card.signingPublicJwk) ||
-      hasPrivateFields(card.exchangePublicJwk) ||
-      (card.keySuite !== 'ed25519-x25519' && card.keySuite !== 'ecdsa-ecdh-p256') ||
-      typeof card.signingPublicJwk.x !== 'string' ||
-      typeof card.exchangePublicJwk.x !== 'string' ||
-      (card.keySuite === 'ed25519-x25519' &&
-        (card.signingPublicJwk.kty !== 'OKP' || card.signingPublicJwk.crv !== 'Ed25519' ||
-          card.exchangePublicJwk.kty !== 'OKP' || card.exchangePublicJwk.crv !== 'X25519')) ||
-      (card.keySuite === 'ecdsa-ecdh-p256' &&
-        (card.signingPublicJwk.kty !== 'EC' || card.signingPublicJwk.crv !== 'P-256' ||
-          typeof card.signingPublicJwk.y !== 'string' || card.exchangePublicJwk.kty !== 'EC' ||
-          card.exchangePublicJwk.crv !== 'P-256' || typeof card.exchangePublicJwk.y !== 'string'))
-    ) {
-      return false;
-    }
-    const fingerprint = await computeFingerprint(card.signingPublicJwk);
-    if (!safeEqual(fingerprint.replace(/\s+/g, '').toUpperCase(), card.fingerprint.replace(/\s+/g, '').toUpperCase())) {
-      return false;
-    }
-    const verifyKey = await importVerifyKey(card.signingPublicJwk, card.keySuite);
-    return verifyBytes(
-      verifyKey,
-      card.keySuite,
-      publicCardBindingBytes(card),
-      card.keyBindingSignatureB64
-    );
-  } catch {
-    return false;
-  }
-}
-
 export interface InnerMessagePayload {
   type: 'message' | 'receipt';
   messageId: string;
@@ -587,9 +374,49 @@ export interface InnerMessagePayload {
   recipientHandle: string;
   subject?: string;
   body: string;
+  attachments?: MessageAttachmentRef[];
+  expiresInSeconds?: number;
+  receiptForMessageId?: string;
   timestamp: number;
   nonce: string;
   signatureB64: string;
+}
+
+function buildCanonicalMessageBytes(payload: {
+  type: 'message' | 'receipt';
+  messageId: string;
+  threadId: string;
+  senderHandle: string;
+  recipientHandle: string;
+  subject?: string;
+  body: string;
+  attachments?: MessageAttachmentRef[];
+  expiresInSeconds?: number;
+  receiptForMessageId?: string;
+  timestamp: number;
+  nonce: string;
+}): Uint8Array {
+  const canonical: Record<string, unknown> = {
+    type: payload.type,
+    messageId: payload.messageId,
+    threadId: payload.threadId,
+    senderHandle: payload.senderHandle,
+    recipientHandle: payload.recipientHandle,
+    subject: payload.subject ?? '',
+    body: payload.body,
+    timestamp: payload.timestamp,
+    nonce: payload.nonce,
+  };
+  if (payload.attachments && payload.attachments.length > 0) {
+    canonical.attachments = payload.attachments;
+  }
+  if (typeof payload.expiresInSeconds === 'number' && payload.expiresInSeconds > 0) {
+    canonical.expiresInSeconds = payload.expiresInSeconds;
+  }
+  if (payload.receiptForMessageId) {
+    canonical.receiptForMessageId = payload.receiptForMessageId;
+  }
+  return encoder.encode(JSON.stringify(canonical));
 }
 
 /**
@@ -611,6 +438,9 @@ export async function sealSenderEnvelope(params: {
   threadId: string;
   subject?: string;
   body: string;
+  attachments?: MessageAttachmentRef[];
+  expiresInSeconds?: number;
+  receiptForMessageId?: string;
   messageId?: string;
   type?: 'message' | 'receipt';
 }): Promise<{ envelope: SealedEnvelope; messageId: string; nonce: string; timestamp: number }> {
@@ -618,20 +448,27 @@ export async function sealSenderEnvelope(params: {
   const envelopeId = randomId(12);
   const nonce = randomId(16);
   const timestamp = Date.now();
+  const msgType = params.type ?? 'message';
+  const attachments = params.attachments && params.attachments.length > 0 ? params.attachments : undefined;
+  const expiresInSeconds =
+    typeof params.expiresInSeconds === 'number' && params.expiresInSeconds > 0
+      ? params.expiresInSeconds
+      : undefined;
 
-  const signedContent = encoder.encode(
-    JSON.stringify({
-      type: params.type ?? 'message',
-      messageId,
-      threadId: params.threadId,
-      senderHandle: params.senderHandle,
-      recipientHandle: params.recipientHandle,
-      subject: params.subject ?? '',
-      body: params.body,
-      timestamp,
-      nonce,
-    })
-  );
+  const signedContent = buildCanonicalMessageBytes({
+    type: msgType,
+    messageId,
+    threadId: params.threadId,
+    senderHandle: params.senderHandle,
+    recipientHandle: params.recipientHandle,
+    subject: params.subject,
+    body: params.body,
+    attachments,
+    expiresInSeconds,
+    receiptForMessageId: params.receiptForMessageId,
+    timestamp,
+    nonce,
+  });
 
   const signatureB64 = await signBytes(
     params.senderSigningPrivateKey,
@@ -640,7 +477,7 @@ export async function sealSenderEnvelope(params: {
   );
 
   const inner: InnerMessagePayload = {
-    type: params.type ?? 'message',
+    type: msgType,
     messageId,
     threadId: params.threadId,
     senderHandle: params.senderHandle,
@@ -649,6 +486,9 @@ export async function sealSenderEnvelope(params: {
     recipientHandle: params.recipientHandle,
     subject: params.subject,
     body: params.body,
+    attachments,
+    expiresInSeconds,
+    receiptForMessageId: params.receiptForMessageId,
     timestamp,
     nonce,
     signatureB64,
@@ -750,19 +590,20 @@ export async function unsealSenderEnvelope(
     const senderSuite: KeySuite =
       payload.senderSigningJwk.crv === 'Ed25519' ? 'ed25519-x25519' : expectedSuite === 'ed25519-x25519' ? 'ecdsa-ecdh-p256' : expectedSuite;
     const verifyKey = await importVerifyKey(payload.senderSigningJwk, senderSuite);
-    const signedContent = encoder.encode(
-      JSON.stringify({
-        type: payload.type,
-        messageId: payload.messageId,
-        threadId: payload.threadId,
-        senderHandle: payload.senderHandle,
-        recipientHandle: payload.recipientHandle,
-        subject: payload.subject ?? '',
-        body: payload.body,
-        timestamp: payload.timestamp,
-        nonce: payload.nonce,
-      })
-    );
+    const signedContent = buildCanonicalMessageBytes({
+      type: payload.type,
+      messageId: payload.messageId,
+      threadId: payload.threadId,
+      senderHandle: payload.senderHandle,
+      recipientHandle: payload.recipientHandle,
+      subject: payload.subject,
+      body: payload.body,
+      attachments: payload.attachments,
+      expiresInSeconds: payload.expiresInSeconds,
+      receiptForMessageId: payload.receiptForMessageId,
+      timestamp: payload.timestamp,
+      nonce: payload.nonce,
+    });
     signatureVerified = await verifyBytes(
       verifyKey,
       senderSuite,
@@ -1021,12 +862,10 @@ export function parsePublicCard(raw: string): VaultPublicCard | null {
     const parsed = JSON.parse(raw) as Partial<VaultPublicCard>;
     if (
       parsed.app !== 'nWokspace-card' ||
-      parsed.version !== 3 ||
       typeof parsed.handle !== 'string' ||
       !parsed.signingPublicJwk ||
       !parsed.exchangePublicJwk ||
-      typeof parsed.fingerprint !== 'string' ||
-      typeof parsed.keyBindingSignatureB64 !== 'string'
+      typeof parsed.fingerprint !== 'string'
     ) {
       return null;
     }
@@ -1069,7 +908,7 @@ export async function registerWebAuthnPRF(handle: string): Promise<{
     const cred = (await navigator.credentials.create({
       publicKey: {
         challenge,
-        rp: { name: 'nWokspace', id: window.location.hostname },
+        rp: { name: 'Afno Workspace', id: window.location.hostname },
         user: { id: userId, name: handle, displayName: handle },
         pubKeyCredParams: [
           { type: 'public-key', alg: -7 },

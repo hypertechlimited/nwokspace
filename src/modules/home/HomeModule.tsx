@@ -7,24 +7,40 @@ import {
   FolderOpen,
   HardDrive,
   Inbox,
+  KeyRound,
   NotebookPen,
   Pin,
+  Plug,
   Search,
+  UserPlus,
   Users,
+  Wallet,
 } from 'lucide-react';
 import { db, formatBytes, formatRelativeTime } from '../../core/db';
+import { filterByVault } from '../../core/vaultScope';
+import { getAllFolderSyncStatuses, type FolderSyncStatus } from '../../core/driveSync';
 import { getRecentItems, type RecentItemEntry } from '../../core/recentItems';
 import { safeDbQuery, useMountedRef } from '../../core/safeAsync';
+import { Calendar } from 'lucide-react';
+import { expandEventsInRange, toIsoDate } from '../../core/calendarRecurrence';
 import type {
+  CalendarEventRecord,
   CaptureTab,
   ContactRecord,
   DocRecord,
   DriveNode,
   InboxMessage,
   LinkedFolderRecord,
+  McpServerRecord,
+  PluginManifest,
+  VaultItemRecord,
   VaultRecord,
+  WalletPassRecord,
+  WalletReceiptRecord,
   WorkspaceModule,
 } from '../../core/types';
+import { AuthenticatorQuickCopyStrip } from '../../components/AuthenticatorQuickCopyStrip';
+import { PluginWidgetFrame } from '../../components/PluginWidgetFrame';
 import { Button, Input, SegmentedControl } from '../../components/ui/primitives';
 
 type ActivityFilter = 'all' | 'docs' | 'drive' | 'inbox' | 'contacts';
@@ -41,7 +57,11 @@ interface ActivityEntry {
 
 interface HomeModuleProps {
   vault: VaultRecord | null;
+  clearSeconds?: number;
+  harnessEnabled?: boolean;
+  enabledWidgetPlugins?: PluginManifest[];
   onNavigate: (mod: WorkspaceModule) => void;
+  onOpenAuthenticator?: () => void;
   onOpenDoc: (docId: string) => void;
   onOpenDriveNode: (nodeId: string, parentId: string | null) => void;
   onOpenContact: (contactId: string) => void;
@@ -51,11 +71,16 @@ interface HomeModuleProps {
   onOpenCapture: (tab?: CaptureTab) => void;
   onOpenMountFolder: () => void;
   onBreadcrumbChange: (label: string) => void;
+  onNotify?: (msg: string, tone?: 'neutral' | 'ok' | 'warn' | 'err') => void;
 }
 
 export const HomeModule: React.FC<HomeModuleProps> = ({
   vault,
+  clearSeconds = 30,
+  harnessEnabled = false,
+  enabledWidgetPlugins = [],
   onNavigate,
+  onOpenAuthenticator,
   onOpenDoc,
   onOpenDriveNode,
   onOpenContact,
@@ -65,6 +90,7 @@ export const HomeModule: React.FC<HomeModuleProps> = ({
   onOpenCapture,
   onOpenMountFolder,
   onBreadcrumbChange,
+  onNotify,
 }) => {
   const mountedRef = useMountedRef();
   const [loading, setLoading] = useState(true);
@@ -77,25 +103,31 @@ export const HomeModule: React.FC<HomeModuleProps> = ({
   const [messages, setMessages] = useState<InboxMessage[]>([]);
   const [contacts, setContacts] = useState<ContactRecord[]>([]);
   const [linkedFolders, setLinkedFolders] = useState<LinkedFolderRecord[]>([]);
+  const [syncStatuses, setSyncStatuses] = useState<Record<string, FolderSyncStatus>>({});
   const [recentVisits, setRecentVisits] = useState<RecentItemEntry[]>([]);
+  const [upcomingEvents, setUpcomingEvents] = useState<CalendarEventRecord[]>([]);
+  const [walletPasses, setWalletPasses] = useState<WalletPassRecord[]>([]);
+  const [walletReceipts, setWalletReceipts] = useState<WalletReceiptRecord[]>([]);
+  const [vaultItems, setVaultItems] = useState<VaultItemRecord[]>([]);
+  const [mcpServers, setMcpServers] = useState<McpServerRecord[]>([]);
 
   const loadOverview = useCallback(async () => {
     setLoadError(null);
     try {
-      const [d, n, m, c, lf] = await Promise.all([
-        safeDbQuery(() => db.docs.orderBy('updatedAt').reverse().limit(40).toArray(), [], 'home.docs'),
+      const [rawD, rawN, rawM, rawC, rawLf] = await Promise.all([
+        safeDbQuery(() => db.docs.orderBy('updatedAt').reverse().toArray(), [], 'home.docs'),
         safeDbQuery(
-          () => db.driveNodes.orderBy('updatedAt').reverse().limit(40).toArray(),
+          () => db.driveNodes.orderBy('updatedAt').reverse().toArray(),
           [],
           'home.driveNodes'
         ),
         safeDbQuery(
-          () => db.messages.orderBy('timestamp').reverse().limit(40).toArray(),
+          () => db.messages.orderBy('timestamp').reverse().toArray(),
           [],
           'home.messages'
         ),
         safeDbQuery(
-          () => db.contacts.orderBy('addedAt').reverse().limit(30).toArray(),
+          () => db.contacts.orderBy('addedAt').reverse().toArray(),
           [],
           'home.contacts'
         ),
@@ -105,13 +137,39 @@ export const HomeModule: React.FC<HomeModuleProps> = ({
           'home.linkedFolders'
         ),
       ]);
+      const d = filterByVault(rawD).slice(0, 40);
+      const n = filterByVault(rawN).slice(0, 40);
+      const m = filterByVault(rawM).slice(0, 40);
+      const c = filterByVault(rawC).slice(0, 30);
+      const lf = filterByVault(rawLf);
+      const today = new Date();
+      const todayIso = toIsoDate(today);
+      const endIso = toIsoDate(new Date(today.getTime() + 86_400_000 * 60));
+      const evRows = filterByVault(
+        await safeDbQuery(() => db.calendarEvents.orderBy('date').toArray(), [], 'home.calendar')
+      );
+      const [rawWP, rawWR, rawVI, rawMCP] = await Promise.all([
+        safeDbQuery(() => db.walletPasses.toArray(), [], 'home.walletPasses'),
+        safeDbQuery(() => db.walletReceipts.toArray(), [], 'home.walletReceipts'),
+        safeDbQuery(() => db.vaultItems.toArray(), [], 'home.vaultItems'),
+        safeDbQuery(() => db.mcpServers.toArray(), [], 'home.mcpServers'),
+      ]);
+      const expanded = expandEventsInRange(evRows, todayIso, endIso, 4);
       if (!mountedRef.current) return;
       setDocs(d);
       setDriveNodes(n);
       setMessages(m);
       setContacts(c);
       setLinkedFolders(lf);
+      setWalletPasses(filterByVault(rawWP));
+      setWalletReceipts(filterByVault(rawWR));
+      setVaultItems(filterByVault(rawVI));
+      setMcpServers(filterByVault(rawMCP));
+      setSyncStatuses(getAllFolderSyncStatuses());
       setRecentVisits(getRecentItems());
+      setUpcomingEvents(
+        expanded.slice(0, 4).map((occ) => ({ ...occ.base, date: occ.occurrenceDate }))
+      );
     } catch (err) {
       if (!mountedRef.current) return;
       setLoadError(err instanceof Error ? err.message : 'Unable to load workspace overview.');
@@ -338,9 +396,19 @@ export const HomeModule: React.FC<HomeModuleProps> = ({
     }
   };
 
+  const upcomingBillsCount = useMemo(() => {
+    const today = toIsoDate(new Date());
+    return walletReceipts.filter((r) => r.recurringCycle !== 'none' && r.nextDueDate && r.nextDueDate >= today).length;
+  }, [walletReceipts]);
+
+  const missingTotpCount = useMemo(
+    () => vaultItems.filter((i) => i.kind === 'login' && !i.hasTotp).length,
+    [vaultItems]
+  );
+
   return (
     <div className="h-full overflow-y-auto">
-      <div className="mx-auto max-w-[1080px] space-y-8 px-6 py-7">
+      <div className="mx-auto max-w-[1160px] space-y-7 px-3.5 py-5 sm:px-6 sm:py-7">
         {/* Header & Primary Actions */}
         <div className="flex flex-wrap items-end justify-between gap-4">
           <div className="min-w-0">
@@ -352,7 +420,7 @@ export const HomeModule: React.FC<HomeModuleProps> = ({
             </h1>
             <p className="mt-1 text-[13px]" style={{ color: 'var(--text-muted)' }}>
               {vault
-                ? `${vault.handle} · Local workspace ready`
+                ? `${vault.handle} · Everything encrypted and stored locally`
                 : 'Recent activity, pinned items, and quick capture across your local workspace'}
             </p>
           </div>
@@ -432,6 +500,134 @@ export const HomeModule: React.FC<HomeModuleProps> = ({
           ))}
         </div>
 
+        {/* Responsive Hub Shortcuts: Wallet, Vault Autofill, People Lookup, MCP Tools */}
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <button
+            type="button"
+            onClick={() => onNavigate('wallet')}
+            className="flex items-start gap-3 rounded-[8px] border p-3.5 text-left transition-colors hover:bg-[var(--bg-hover)]"
+            style={{ borderColor: 'var(--border-hairline)', backgroundColor: 'var(--bg-canvas)' }}
+          >
+            <Wallet className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.5} style={{ color: 'var(--accent)' }} />
+            <div className="min-w-0">
+              <p className="text-[12.5px] font-semibold">Afno Wallet</p>
+              <p className="font-mono-tabular mt-0.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                {walletPasses.length} passes · {upcomingBillsCount} due
+              </p>
+            </div>
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('vault')}
+            className="flex items-start gap-3 rounded-[8px] border p-3.5 text-left transition-colors hover:bg-[var(--bg-hover)]"
+            style={{ borderColor: 'var(--border-hairline)', backgroundColor: 'var(--bg-canvas)' }}
+          >
+            <KeyRound className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.5} style={{ color: 'var(--accent)' }} />
+            <div className="min-w-0">
+              <p className="text-[12.5px] font-semibold">Vault Autofill</p>
+              <p className="font-mono-tabular mt-0.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                {vaultItems.length} items{missingTotpCount > 0 ? ` · ${missingTotpCount} no 2FA` : ''}
+              </p>
+            </div>
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('contacts')}
+            className="flex items-start gap-3 rounded-[8px] border p-3.5 text-left transition-colors hover:bg-[var(--bg-hover)]"
+            style={{ borderColor: 'var(--border-hairline)', backgroundColor: 'var(--bg-canvas)' }}
+          >
+            <UserPlus className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.5} style={{ color: 'var(--accent)' }} />
+            <div className="min-w-0">
+              <p className="text-[12.5px] font-semibold">Find by Username</p>
+              <p className="font-mono-tabular mt-0.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                {contacts.length} saved · WebFinger / NIP-05
+              </p>
+            </div>
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate(harnessEnabled ? 'harness' : 'settings')}
+            className="flex items-start gap-3 rounded-[8px] border p-3.5 text-left transition-colors hover:bg-[var(--bg-hover)]"
+            style={{ borderColor: 'var(--border-hairline)', backgroundColor: 'var(--bg-canvas)' }}
+          >
+            <Plug className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.5} style={{ color: 'var(--accent)' }} />
+            <div className="min-w-0">
+              <p className="text-[12.5px] font-semibold">
+                {harnessEnabled ? 'MCP & Recipes' : 'Plugins & MCP'}
+              </p>
+              <p className="font-mono-tabular mt-0.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                {harnessEnabled
+                  ? `${mcpServers.length} connectors active`
+                  : 'Disabled · Enable in Settings'}
+              </p>
+            </div>
+          </button>
+        </div>
+
+        {/* 1-Tap 2FA Authenticator Quick Copy Strip */}
+        <AuthenticatorQuickCopyStrip
+          vault={vault}
+          clearSeconds={clearSeconds}
+          onOpenAuthenticator={onOpenAuthenticator ?? (() => onNavigate('vault'))}
+          onNotify={onNotify ?? (() => {})}
+        />
+
+        {/* Disk Folder Sync Status & Conflicts */}
+        {linkedFolders.length > 0 && (
+          <section
+            className="rounded-[8px] border"
+            style={{
+              borderColor: 'var(--border-hairline)',
+              backgroundColor: 'var(--bg-rail)',
+            }}
+          >
+            <div
+              className="flex items-center justify-between border-b px-4 py-2.5"
+              style={{ borderColor: 'var(--border-hairline)' }}
+            >
+              <span className="flex items-center gap-2 text-[12.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.5} style={{ color: 'var(--text-faint)' }} />
+                Disk Folder Sync
+              </span>
+              <button
+                type="button"
+                onClick={() => onNavigate('drive')}
+                className="text-[11.5px] transition-colors hover:underline"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                Open Drive
+              </button>
+            </div>
+            <div className="divide-y" style={{ borderColor: 'var(--border-hairline)' }}>
+              {linkedFolders.slice(0, 4).map((lf) => {
+                const st = syncStatuses[lf.id];
+                const hasConflicts = Boolean(st && st.conflictCount > 0);
+                return (
+                  <button
+                    key={lf.id}
+                    type="button"
+                    onClick={() => onNavigate('drive')}
+                    className="flex w-full items-center justify-between gap-3 px-4 py-2.5 text-left text-xs transition-colors hover:bg-[var(--bg-hover)]"
+                    style={{ borderColor: 'var(--border-hairline)' }}
+                  >
+                    <span className="truncate font-medium" style={{ color: 'var(--text-primary)' }}>
+                      {lf.label}
+                    </span>
+                    <span
+                      className="font-mono-tabular shrink-0 text-[11px]"
+                      style={{ color: hasConflicts ? 'var(--semantic-warn)' : 'var(--text-faint)' }}
+                    >
+                      {st
+                        ? `${hasConflicts ? `${st.conflictCount} conflict${st.conflictCount === 1 ? '' : 's'} · ` : ''}${st.pullCount}↓ ${st.pushCount}↑ · ${formatRelativeTime(st.lastScannedAt)}`
+                        : 'Not scanned yet'}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+        )}
+
         {/* Calm Overview: Pinned & Recently Visited */}
         <div className="grid grid-cols-1 gap-8 lg:grid-cols-2">
           <section className="space-y-3">
@@ -457,7 +653,7 @@ export const HomeModule: React.FC<HomeModuleProps> = ({
                 {[0, 1, 2].map((i) => (
                   <div
                     key={i}
-                    className="h-[44px] animate-pulse rounded-[6px] border"
+                    className="h-[44px] rounded-[6px] border"
                     style={{
                       borderColor: 'var(--border-hairline)',
                       backgroundColor: 'var(--bg-rail)',
@@ -535,7 +731,7 @@ export const HomeModule: React.FC<HomeModuleProps> = ({
                 {[0, 1, 2].map((i) => (
                   <div
                     key={i}
-                    className="h-[44px] animate-pulse rounded-[6px] border"
+                    className="h-[44px] rounded-[6px] border"
                     style={{
                       borderColor: 'var(--border-hairline)',
                       backgroundColor: 'var(--bg-rail)',
@@ -628,7 +824,7 @@ export const HomeModule: React.FC<HomeModuleProps> = ({
                   { value: 'contacts', label: 'Contacts' },
                 ]}
               />
-              <div className="relative w-[190px]">
+              <div className="relative w-full sm:w-[190px]">
                 <Search
                   className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2"
                   strokeWidth={1.5}
@@ -649,7 +845,7 @@ export const HomeModule: React.FC<HomeModuleProps> = ({
               {[0, 1, 2, 3].map((i) => (
                 <div
                   key={i}
-                  className="h-[46px] animate-pulse rounded-[6px] border"
+                  className="h-[46px] rounded-[6px] border"
                   style={{
                     borderColor: 'var(--border-hairline)',
                     backgroundColor: 'var(--bg-rail)',
@@ -712,6 +908,66 @@ export const HomeModule: React.FC<HomeModuleProps> = ({
             </div>
           )}
         </section>
+
+        {/* Afno Upcoming Calendar Agenda */}
+        {upcomingEvents.length > 0 && (
+          <section>
+            <div
+              className="rounded-[8px] border p-4"
+              style={{ borderColor: 'var(--border-hairline)', backgroundColor: 'var(--bg-rail)' }}
+            >
+              <div className="mb-2.5 flex items-center justify-between">
+                <span className="inline-flex items-center gap-2 text-[12.5px] font-semibold">
+                  <Calendar className="h-3.5 w-3.5" strokeWidth={1.5} style={{ color: 'var(--accent)' }} />
+                  Upcoming Events
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('calendar')}
+                  className="text-[11.5px] font-medium hover:underline"
+                  style={{ color: 'var(--accent)' }}
+                >
+                  Open Calendar
+                </button>
+              </div>
+              <div className="divide-y" style={{ borderColor: 'var(--border-hairline)' }}>
+                {upcomingEvents.map((ev, idx) => (
+                  <div
+                    key={`${ev.id}-${ev.date}-${idx}`}
+                    className="flex items-center justify-between gap-2 py-2 text-[12px]"
+                    style={{ borderColor: 'var(--border-hairline)' }}
+                  >
+                    <span className="truncate font-medium">
+                      {ev.title}
+                      {ev.recurrence && ev.recurrence !== 'none' && (
+                        <span className="ml-1.5 text-[11px] font-normal" style={{ color: 'var(--text-faint)' }}>
+                          · {ev.recurrence}
+                        </span>
+                      )}
+                    </span>
+                    <span className="font-mono-tabular shrink-0 text-[11px]" style={{ color: 'var(--text-faint)' }}>
+                      {ev.date} {ev.allDay ? '' : ev.startTime}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </section>
+        )}
+
+        {/* Sandboxed Plugin Widget Slots */}
+        {enabledWidgetPlugins.length > 0 && (
+          <section className="space-y-3">
+            <h2 className="text-[13px] font-semibold tracking-[-0.01em]" style={{ color: 'var(--text-primary)' }}>
+              Plugin Widgets
+            </h2>
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+              {enabledWidgetPlugins.map((plugin) => (
+                <PluginWidgetFrame key={plugin.id} manifest={plugin} />
+              ))}
+            </div>
+          </section>
+        )}
       </div>
     </div>
   );

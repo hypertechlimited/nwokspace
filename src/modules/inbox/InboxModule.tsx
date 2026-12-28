@@ -1,54 +1,68 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import QRCode from 'qrcode';
 import {
   AlertTriangle,
   ArrowLeft,
+  Calendar,
+  Camera,
   Check,
   CheckCheck,
+  Clock,
+  Columns3,
   Copy,
   Download,
   FileText,
+  HardDrive,
   Lock,
+  Mic,
   Paperclip,
   Plus,
   RefreshCw,
   RotateCw,
   Search,
-  Share2,
   Send,
+  ShieldCheck,
   Star,
   Trash2,
   Upload,
   UserPlus,
   X,
 } from 'lucide-react';
+import { ConvertMessageModal } from '../../components/inbox/ConvertMessageModal';
 import {
   deleteBlindEnvelope,
   pullBlindEnvelopes,
   pushBlindEnvelope,
 } from '../../core/byoServer';
 import {
-  computeFingerprint,
-  createVaultPublicCard,
   parsePublicCard,
   randomId,
   sealSenderEnvelope,
   unsealSenderEnvelope,
-  verifyVaultPublicCard,
 } from '../../core/crypto';
 import { copySensitiveText } from '../../core/clipboard';
 import { db, formatBytes, formatRelativeTime, recordAndCheckReplayNonce } from '../../core/db';
+import { filterByVault, getActiveVaultId } from '../../core/vaultScope';
+import { MailBulkBar } from './MailBulkBar';
+import { MailFilterBar, type MailFilterMode } from './MailFilterBar';
+import {
+  deriveMutualSafetyCode,
+  extractPlusTag,
+  formatCleanHandle,
+} from '../../core/hybridIdentity';
 import { safeDbQuery, useMountedRef } from '../../core/safeAsync';
-import { readDecryptedDriveFile } from '../../core/nativeApis';
+import { readEncryptedBlob } from '../../core/opfsStorage';
 import { recordRecentItem } from '../../core/recentItems';
+import { loadSecureDraft, removeSecureDraft, saveSecureDraft } from '../../core/secureDrafts';
 import { downloadTextFile } from '../../core/selfHost';
 import {
   moveMessageToTrash,
   moveThreadToTrash,
   restoreTrashItem,
 } from '../../core/trash';
+import { decryptFileOffThread } from '../../core/workerClient';
 import type {
   ContactRecord,
+  DocRecord,
   DriveNode,
   HarnessPrefs,
   InboxMessage,
@@ -57,9 +71,13 @@ import type {
   VaultPublicCard,
   VaultRecord,
 } from '../../core/types';
+import { saveBlobToEncryptedDrive } from '../../core/nativeApis';
+import { createDriveP2PChannel, type DriveP2PChannel } from '../../transport/driveTransfer';
 import { closeP2PRoom, openP2PRoom } from '../../transport/trysteroService';
+import { InlineCaptureModal } from '../../components/InlineCapturePopover';
 import { SealMark, StatusMark } from '../../components/ui/marks';
 import {
+  AdaptiveInspector,
   Button,
   EmptyState,
   IconButton,
@@ -71,6 +89,37 @@ import {
   Textarea,
 } from '../../components/ui/primitives';
 
+const MAX_ATTACHMENTS = 10;
+const ENVELOPE_WARN_BYTES = 65_536;
+
+interface InboxTransferItem {
+  id: string;
+  fileName: string;
+  direction: 'send' | 'receive';
+  transferred: number;
+  total: number;
+  speedBps: number;
+  status: 'active' | 'done' | 'error';
+  verified?: boolean;
+  abort?: () => void;
+}
+
+const DISAPPEAR_OPTIONS: { value: number; label: string }[] = [
+  { value: 0, label: 'Timer: Off' },
+  { value: 300, label: '5m' },
+  { value: 3600, label: '1h' },
+  { value: 86400, label: '24h' },
+  { value: 604800, label: '7d' },
+];
+
+function formatRemaining(expiresAt: number, now: number): string {
+  const diffSec = Math.max(0, Math.ceil((expiresAt - now) / 1000));
+  if (diffSec < 60) return `${diffSec}s left`;
+  if (diffSec < 3600) return `${Math.ceil(diffSec / 60)}m left`;
+  if (diffSec < 86400) return `${Math.ceil(diffSec / 3600)}h left`;
+  return `${Math.ceil(diffSec / 86400)}d left`;
+}
+
 interface InboxModuleProps {
   vault: VaultRecord | null;
   prefs: HarnessPrefs;
@@ -79,6 +128,7 @@ interface InboxModuleProps {
   composeSignal?: number;
   onUpdatePrefs?: (patch: Partial<HarnessPrefs>) => void;
   onStartClaimVault: () => void;
+  onOpenDoc?: (docId: string) => void;
   onUnreadChange: (count: number) => void;
   onTrashChanged: () => void;
   onBreadcrumbChange: (label: string) => void;
@@ -89,38 +139,6 @@ interface InboxModuleProps {
   ) => void;
 }
 
-async function parseValidatedPeerCard(raw: string): Promise<VaultPublicCard | null> {
-  const clean = raw.trim();
-  if (!clean || clean.length > 16_384) return null;
-  const parsed = parsePublicCard(clean);
-  if (
-    !parsed ||
-    parsed.version !== 3 ||
-    parsed.handle.length > 160 ||
-    (parsed.keySuite !== 'ed25519-x25519' && parsed.keySuite !== 'ecdsa-ecdh-p256')
-  ) {
-    return null;
-  }
-  const signing = parsed.signingPublicJwk;
-  const exchange = parsed.exchangePublicJwk;
-  if (
-    typeof signing.x !== 'string' ||
-    typeof exchange.x !== 'string' ||
-    (parsed.keySuite === 'ed25519-x25519' &&
-      (signing.kty !== 'OKP' || signing.crv !== 'Ed25519' || exchange.kty !== 'OKP' || exchange.crv !== 'X25519')) ||
-    (parsed.keySuite === 'ecdsa-ecdh-p256' &&
-      (signing.kty !== 'EC' || signing.crv !== 'P-256' || exchange.kty !== 'EC' || exchange.crv !== 'P-256'))
-  ) {
-    return null;
-  }
-  const recomputed = await computeFingerprint(signing);
-  const normalize = (value: string) => value.replace(/\s+/g, '').toUpperCase();
-  return normalize(recomputed) === normalize(parsed.fingerprint) &&
-    await verifyVaultPublicCard(parsed)
-    ? parsed
-    : null;
-}
-
 export const InboxModule: React.FC<InboxModuleProps> = ({
   vault,
   prefs,
@@ -129,6 +147,7 @@ export const InboxModule: React.FC<InboxModuleProps> = ({
   composeSignal,
   onUpdatePrefs,
   onStartClaimVault,
+  onOpenDoc,
   onUnreadChange,
   onTrashChanged,
   onBreadcrumbChange,
@@ -138,7 +157,19 @@ export const InboxModule: React.FC<InboxModuleProps> = ({
   const [messages, setMessages] = useState<InboxMessage[]>([]);
   const [selectedPeerHandle, setSelectedPeerHandle] = useState<string | null>(null);
   const [search, setSearch] = useState('');
-  const [filterMode, setFilterMode] = useState<'all' | 'queued' | 'starred' | 'verified'>('all');
+  const [inboxBucketFilter, setInboxBucketFilter] = useState<'primary' | 'requests'>('primary');
+  const [filterMode, setFilterMode] = useState<MailFilterMode>('all');
+  const [activeLabel, setActiveLabel] = useState<string | null>(null);
+  const [selectedPeers, setSelectedPeers] = useState<string[]>([]);
+  const mailLabels = useMemo(() => prefs.mailLabels ?? [], [prefs.mailLabels]);
+  const [convertState, setConvertState] = useState<{
+    open: boolean;
+    mode: 'task' | 'event';
+    message: InboxMessage | null;
+  }>({ open: false, mode: 'task', message: null });
+  const [safetyCodeOpen, setSafetyCodeOpen] = useState(false);
+  const [safetyCode, setSafetyCode] = useState('');
+  const [safetyCodeLoading, setSafetyCodeLoading] = useState(false);
   const [draftBody, setDraftBody] = useState('');
   const [draftSubject, setDraftSubject] = useState('');
   const [draftAttachments, setDraftAttachments] = useState<MessageAttachmentRef[]>([]);
@@ -153,15 +184,35 @@ export const InboxModule: React.FC<InboxModuleProps> = ({
 
   // Modals
   const [showAddContact, setShowAddContact] = useState(false);
-  const [showMyCardModal, setShowMyCardModal] = useState(false);
-  const [myCardJson, setMyCardJson] = useState('');
-  const [myCardQrUrl, setMyCardQrUrl] = useState('');
   const [cardInput, setCardInput] = useState('');
   const [showImportEnvelope, setShowImportEnvelope] = useState(false);
   const [envelopeInput, setEnvelopeInput] = useState('');
   const [showAttachModal, setShowAttachModal] = useState(false);
+  const [attachTab, setAttachTab] = useState<'drive' | 'docs'>('drive');
   const [driveFiles, setDriveFiles] = useState<DriveNode[]>([]);
+  const [workspaceDocs, setWorkspaceDocs] = useState<DocRecord[]>([]);
   const [syncingDropbox, setSyncingDropbox] = useState(false);
+  const [disappearSeconds, setDisappearSeconds] = useState(0);
+  const [inlineCaptureMode, setInlineCaptureMode] = useState<'photo' | 'voice' | null>(null);
+  const [transfers, setTransfers] = useState<InboxTransferItem[]>([]);
+  const [p2pFilePeers, setP2pFilePeers] = useState<string[]>([]);
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  const driveChannelRef = useRef<DriveP2PChannel | null>(null);
+  const sentReceiptsRef = useRef<Set<string>>(new Set());
+
+  const draftEstimatedBytes = useMemo(() => {
+    try {
+      return new TextEncoder().encode(
+        JSON.stringify({
+          subject: draftSubject,
+          body: draftBody,
+          attachments: draftAttachments,
+        })
+      ).length;
+    } catch {
+      return draftBody.length;
+    }
+  }, [draftSubject, draftBody, draftAttachments]);
 
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const draftLoadedPeerRef = useRef<string | null>(null);
@@ -171,10 +222,12 @@ export const InboxModule: React.FC<InboxModuleProps> = ({
 
   const mountedRef = useMountedRef();
   const loadData = useCallback(async () => {
-    const [allContacts, allMsgs] = await Promise.all([
+    const [rawContacts, rawMsgs] = await Promise.all([
       safeDbQuery(() => db.contacts.orderBy('addedAt').reverse().toArray(), [], 'inbox.contacts'),
       safeDbQuery(() => db.messages.orderBy('timestamp').toArray(), [], 'inbox.messages'),
     ]);
+    const allContacts = filterByVault(rawContacts);
+    const allMsgs = filterByVault(rawMsgs);
     if (!mountedRef.current) return;
     setContacts(allContacts);
     setMessages(allMsgs);
@@ -188,6 +241,26 @@ export const InboxModule: React.FC<InboxModuleProps> = ({
   useEffect(() => {
     void loadData();
   }, [loadData]);
+
+  // Periodically sweep expired disappearing messages
+  useEffect(() => {
+    const sweep = async () => {
+      const now = Date.now();
+      setNowTick(now);
+      const expired = await safeDbQuery(
+        () => db.messages.filter((m) => typeof m.expiresAt === 'number' && m.expiresAt <= now).toArray(),
+        [],
+        'inbox.expire.sweep'
+      );
+      if (expired.length > 0) {
+        await db.messages.bulkDelete(expired.map((m) => m.id));
+        if (mountedRef.current) await loadData();
+      }
+    };
+    void sweep();
+    const timer = window.setInterval(() => void sweep(), 30_000);
+    return () => window.clearInterval(timer);
+  }, [loadData, mountedRef]);
 
   // Honor cross-module handoff (e.g., Contacts -> Message)
   useEffect(() => {
@@ -226,10 +299,11 @@ export const InboxModule: React.FC<InboxModuleProps> = ({
     draftLoadedPeerRef.current = selectedPeerHandle;
     setThreadSearch('');
     setThreadSearchOpen(false);
-    try {
-      const raw = window.localStorage.getItem(`nw-draft-${selectedPeerHandle}`);
-      if (raw) {
-        const parsed = JSON.parse(raw) as { subject?: string; body?: string };
+    const scopeKey = `mail-${selectedPeerHandle}`;
+    let active = true;
+    void loadSecureDraft<{ subject?: string; body?: string }>(scopeKey).then((parsed) => {
+      if (!active) return;
+      if (parsed) {
         setDraftSubject(parsed.subject ?? '');
         setDraftBody(parsed.body ?? '');
         setDraftSavedHint(Boolean(parsed.subject?.trim() || parsed.body?.trim()));
@@ -238,30 +312,25 @@ export const InboxModule: React.FC<InboxModuleProps> = ({
         setDraftBody('');
         setDraftSavedHint(false);
       }
-    } catch {
-      setDraftSubject('');
-      setDraftBody('');
-      setDraftSavedHint(false);
-    }
+    });
     setDraftAttachments([]);
+    return () => {
+      active = false;
+    };
   }, [selectedPeerHandle]);
 
-  // Persist local draft per peer
+  // Persist draft in runtime memory + encrypted sessionStorage (zero plaintext localStorage)
   useEffect(() => {
     if (!selectedPeerHandle || draftLoadedPeerRef.current !== selectedPeerHandle) return;
-    const key = `nw-draft-${selectedPeerHandle}`;
+    const scopeKey = `mail-${selectedPeerHandle}`;
     if (!draftSubject.trim() && !draftBody.trim()) {
-      window.localStorage.removeItem(key);
+      removeSecureDraft(scopeKey);
       setDraftSavedHint(false);
       return;
     }
     const timer = window.setTimeout(() => {
-      try {
-        window.localStorage.setItem(key, JSON.stringify({ subject: draftSubject, body: draftBody }));
-        setDraftSavedHint(true);
-      } catch {
-        // Ignore storage quota issues
-      }
+      void saveSecureDraft(scopeKey, { subject: draftSubject, body: draftBody });
+      setDraftSavedHint(true);
     }, 250);
     return () => window.clearTimeout(timer);
   }, [selectedPeerHandle, draftSubject, draftBody]);
@@ -349,7 +418,8 @@ export const InboxModule: React.FC<InboxModuleProps> = ({
         );
 
         if (payload.type === 'receipt') {
-          await db.messages.update(payload.messageId, {
+          const targetId = payload.receiptForMessageId ?? payload.messageId;
+          await db.messages.update(targetId, {
             status: 'read',
             readAt: payload.timestamp,
           });
@@ -364,6 +434,10 @@ export const InboxModule: React.FC<InboxModuleProps> = ({
           payload.body
         );
 
+        const expiresIn =
+          typeof payload.expiresInSeconds === 'number' && payload.expiresInSeconds > 0
+            ? payload.expiresInSeconds
+            : undefined;
         const msg: InboxMessage = {
           id: payload.messageId,
           threadId: payload.threadId,
@@ -373,11 +447,15 @@ export const InboxModule: React.FC<InboxModuleProps> = ({
           direction: 'in',
           subject: payload.subject,
           body: payload.body,
+          attachments: payload.attachments,
           timestamp: payload.timestamp,
           status: 'delivered',
           signatureVerified: keyChanged ? false : signatureVerified,
           envelopeJson: JSON.stringify(env),
           envelopeNonce: payload.nonce,
+          expiresInSeconds: expiresIn,
+          expiresAt: expiresIn ? payload.timestamp + expiresIn * 1000 : undefined,
+          vaultId: getActiveVaultId(),
         };
         await db.messages.put(msg);
         await loadData();
@@ -401,7 +479,7 @@ export const InboxModule: React.FC<InboxModuleProps> = ({
     };
   }, [vault, prefs.relayStrategy, prefs.customRelays, prefs.turnUrls, loadData, onNotify, flagKeyChangeIfNeeded]);
 
-  const threads = useMemo(() => {
+  const allThreads = useMemo(() => {
     const map = new Map<
       string,
       {
@@ -412,53 +490,111 @@ export const InboxModule: React.FC<InboxModuleProps> = ({
         queued: number;
         starred: number;
         verified: boolean;
+        knownContact: boolean;
+        hasOutbound: boolean;
+        bucket: 'primary' | 'requests';
+        protocolLabel: string;
+        autoTag?: string;
+        hasAttachments: boolean;
+        labels: string[];
       }
     >();
 
     for (const c of contacts) {
       map.set(c.handle, {
         peerHandle: c.handle,
-        displayName: c.displayName || c.handle,
+        displayName: c.displayName || formatCleanHandle(c.handle),
         unread: 0,
         queued: 0,
         starred: 0,
         verified: c.verified,
+        knownContact: true,
+        hasOutbound: false,
+        bucket: 'primary',
+        protocolLabel: 'nostr · E2EE',
+        hasAttachments: false,
+        labels: [],
       });
     }
 
     for (const m of messages) {
       const existing = map.get(m.peerHandle) ?? {
         peerHandle: m.peerHandle,
-        displayName: m.peerHandle,
+        displayName: formatCleanHandle(m.peerHandle),
         unread: 0,
         queued: 0,
         starred: 0,
         verified: m.signatureVerified,
+        knownContact: false,
+        hasOutbound: false,
+        bucket: 'primary' as const,
+        protocolLabel: 'nostr · E2EE',
+        hasAttachments: false,
+        labels: [],
       };
       if (!existing.lastMessage || m.timestamp > existing.lastMessage.timestamp) {
         existing.lastMessage = m;
+        existing.protocolLabel =
+          m.protocol === 'smtp' ? 'smtp · Zero-Access' : 'nostr · E2EE';
+        existing.autoTag =
+          m.autoTag ?? (m.recipientHandle ? extractPlusTag(m.recipientHandle) : undefined);
       }
+      if (m.direction === 'out') existing.hasOutbound = true;
       if (m.direction === 'in' && !m.readAt) existing.unread += 1;
       if (m.status === 'queued') existing.queued += 1;
       if (m.starred) existing.starred += 1;
+      if (m.attachments && m.attachments.length > 0) existing.hasAttachments = true;
+      if (m.labels?.length) {
+        existing.labels = Array.from(new Set([...existing.labels, ...m.labels]));
+      }
       map.set(m.peerHandle, existing);
     }
 
-    const q = search.trim().toLowerCase();
     return Array.from(map.values())
-      .filter((t) => {
-        if (filterMode === 'queued' && t.queued === 0) return false;
-        if (filterMode === 'starred' && t.starred === 0) return false;
-        if (filterMode === 'verified' && !t.verified) return false;
-        if (!q) return true;
-        return (
-          t.peerHandle.toLowerCase().includes(q) ||
-          (t.lastMessage?.body.toLowerCase().includes(q) ?? false) ||
-          (t.lastMessage?.subject?.toLowerCase().includes(q) ?? false)
-        );
+      .map((t) => {
+        const msgBucket = t.lastMessage?.inboxBucket;
+        const isRequest =
+          msgBucket === 'requests' ||
+          msgBucket === 'junk' ||
+          (!t.knownContact && !t.hasOutbound && t.lastMessage?.direction === 'in');
+        return {
+          ...t,
+          bucket: isRequest ? ('requests' as const) : ('primary' as const),
+        };
       })
       .sort((a, b) => (b.lastMessage?.timestamp ?? 0) - (a.lastMessage?.timestamp ?? 0));
-  }, [contacts, messages, search, filterMode]);
+  }, [contacts, messages]);
+
+  const primaryThreadCount = useMemo(
+    () => allThreads.filter((t) => t.bucket === 'primary').length,
+    [allThreads]
+  );
+  const requestThreadCount = useMemo(
+    () => allThreads.filter((t) => t.bucket === 'requests').length,
+    [allThreads]
+  );
+
+  const threads = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return allThreads.filter((t) => {
+      if (t.bucket !== inboxBucketFilter) return false;
+      if (filterMode === 'unread' && t.unread === 0) return false;
+      if (filterMode === 'queued' && t.queued === 0) return false;
+      if (filterMode === 'starred' && t.starred === 0) return false;
+      if (filterMode === 'attachments' && !t.hasAttachments) return false;
+      if (filterMode === 'verified' && !t.verified) return false;
+      if (activeLabel && !t.labels.includes(activeLabel)) return false;
+      if (!q) return true;
+      return (
+        formatCleanHandle(t.peerHandle).toLowerCase().includes(q) ||
+        t.peerHandle.toLowerCase().includes(q) ||
+        (t.autoTag?.toLowerCase().includes(q) ?? false) ||
+        t.labels.some((l) => l.toLowerCase().includes(q)) ||
+        (t.lastMessage?.body.toLowerCase().includes(q) ?? false) ||
+        (t.lastMessage?.subject?.toLowerCase().includes(q) ?? false)
+      );
+    });
+  }, [allThreads, inboxBucketFilter, search, filterMode, activeLabel]);
 
   const activeThreadMessages = useMemo(() => {
     if (!selectedPeerHandle) return [];
@@ -479,6 +615,44 @@ export const InboxModule: React.FC<InboxModuleProps> = ({
   const activeContact = contacts.find((c) => c.handle === selectedPeerHandle) ?? null;
 
   useEffect(() => {
+    if (!safetyCodeOpen || !vault || !activeContact?.fingerprint || activeContact.fingerprint === 'PENDING CARD') {
+      setSafetyCode('');
+      setSafetyCodeLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setSafetyCodeLoading(true);
+    void deriveMutualSafetyCode(vault.fingerprint, activeContact.fingerprint)
+      .then((code) => {
+        if (!cancelled) {
+          setSafetyCode(code);
+          setSafetyCodeLoading(false);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setSafetyCode('');
+          setSafetyCodeLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [safetyCodeOpen, vault, activeContact?.fingerprint]);
+
+  const handleMarkContactVerified = async () => {
+    if (!activeContact) return;
+    await db.contacts.update(activeContact.id, {
+      verified: true,
+      trustLevel: 'verified',
+      pendingKeyChange: undefined,
+    });
+    await loadData();
+    setSafetyCodeOpen(false);
+    onNotify(`Marked ${formatCleanHandle(activeContact.handle)} as verified.`, 'ok');
+  };
+
+  useEffect(() => {
     onBreadcrumbChange(selectedPeerHandle ?? 'Threads');
     if (selectedPeerHandle) {
       recordRecentItem({
@@ -491,81 +665,182 @@ export const InboxModule: React.FC<InboxModuleProps> = ({
     }
   }, [selectedPeerHandle, activeContact?.displayName, onBreadcrumbChange]);
 
-  // Mark incoming messages as read when viewed
+  // Mark incoming messages as read & optionally emit signed read receipts
   useEffect(() => {
     if (!selectedPeerHandle) return;
     const unread = messages.filter(
       (m) => m.peerHandle === selectedPeerHandle && m.direction === 'in' && !m.readAt
     );
     if (unread.length === 0) return;
+    const peer = contacts.find((c) => c.handle === selectedPeerHandle);
     void (async () => {
       const now = Date.now();
       await Promise.all(
         unread.map((m) => db.messages.update(m.id, { readAt: now, status: 'read' }))
       );
+      if (
+        vault &&
+        prefs.readReceiptsEnabled !== false &&
+        peer?.exchangePublicJwk?.x
+      ) {
+        for (const m of unread) {
+          if (sentReceiptsRef.current.has(m.id)) continue;
+          sentReceiptsRef.current.add(m.id);
+          try {
+            const { envelope } = await sealSenderEnvelope({
+              type: 'receipt',
+              receiptForMessageId: m.id,
+              senderHandle: vault.handle,
+              senderFingerprint: vault.fingerprint,
+              senderSigningPrivateKey: vault.signingKeyPair.privateKey,
+              senderSigningPublicJwk: vault.signingPublicJwk,
+              senderKeySuite: vault.keySuite,
+              recipientHandle: peer.handle,
+              recipientExchangePublicJwk: peer.exchangePublicJwk,
+              recipientKeySuite: peer.keySuite,
+              threadId: peer.handle,
+              body: '',
+            });
+            if (roomConnectedPeers.length > 0 && sendEnvelopeRef.current) {
+              await sendEnvelopeRef.current(envelope);
+            } else if (byoEnabled && prefs.byoServer) {
+              await pushBlindEnvelope(prefs.byoServer, peer.fingerprint, envelope);
+            }
+          } catch {
+            // Read receipt delivery is best-effort
+          }
+        }
+      }
       await loadData();
     })();
-  }, [selectedPeerHandle, messages, loadData]);
+  }, [
+    selectedPeerHandle,
+    messages,
+    contacts,
+    vault,
+    prefs.readReceiptsEnabled,
+    prefs.byoServer,
+    byoEnabled,
+    roomConnectedPeers.length,
+    loadData,
+  ]);
+
+  // Open deterministic 64 KB WebRTC file-transfer room for the active peer pair
+  useEffect(() => {
+    const peerFp = activeContact?.fingerprint;
+    if (!vault || !peerFp || peerFp === 'PENDING CARD') {
+      driveChannelRef.current?.destroy();
+      driveChannelRef.current = null;
+      setP2pFilePeers([]);
+      return;
+    }
+    const sorted = [vault.fingerprint, peerFp]
+      .map((s) => s.replace(/\s+/g, '').toLowerCase())
+      .sort()
+      .join('-');
+    const pairRoomId = `nw-drv-pair-${sorted}`;
+    let channel: DriveP2PChannel | null = null;
+    try {
+      channel = createDriveP2PChannel(
+        pairRoomId,
+        {
+          strategy: prefs.relayStrategy,
+          customRelays: prefs.customRelays,
+          turnUrls: prefs.turnUrls,
+        },
+        {
+          onPeersChange: (peers) => setP2pFilePeers(peers),
+          onReceiveProgress: (meta, receivedBytes) => {
+            setTransfers((prev) => {
+              const idx = prev.findIndex((t) => t.id === meta.transferId);
+              const next: InboxTransferItem = {
+                id: meta.transferId,
+                fileName: meta.fileName,
+                direction: 'receive',
+                transferred: receivedBytes,
+                total: meta.totalBytes,
+                speedBps: 0,
+                status: 'active',
+              };
+              if (idx === -1) return [next, ...prev.slice(0, 4)];
+              const copy = [...prev];
+              copy[idx] = { ...copy[idx], ...next };
+              return copy;
+            });
+          },
+          onReceiveComplete: (result) => {
+            void (async () => {
+              try {
+                const blob = new Blob([result.buffer], {
+                  type: result.meta.mimeType || 'application/octet-stream',
+                });
+                await saveBlobToEncryptedDrive(result.meta.fileName, result.meta.mimeType, blob);
+                setTransfers((prev) =>
+                  prev.map((t) =>
+                    t.id === result.meta.transferId
+                      ? {
+                          ...t,
+                          transferred: result.meta.totalBytes,
+                          status: 'done',
+                          verified: result.verified,
+                        }
+                      : t
+                  )
+                );
+                onNotify(
+                  result.verified
+                    ? `Received & SHA-256 verified ${result.meta.fileName} into Drive.`
+                    : `Received ${result.meta.fileName} (SHA-256 mismatch!).`,
+                  result.verified ? 'ok' : 'warn'
+                );
+              } catch {
+                onNotify(`Failed to store received file ${result.meta.fileName}.`, 'err');
+              }
+            })();
+          },
+          onError: (msg) => onNotify(msg, 'warn'),
+        }
+      );
+      driveChannelRef.current = channel;
+    } catch {
+      driveChannelRef.current = null;
+    }
+    return () => {
+      channel?.destroy();
+      if (driveChannelRef.current === channel) {
+        driveChannelRef.current = null;
+      }
+      setP2pFilePeers([]);
+    };
+  }, [vault, activeContact?.fingerprint, prefs.relayStrategy, prefs.customRelays, prefs.turnUrls, onNotify]);
 
   const handleCopyMyCard = async () => {
     if (!vault) {
       onStartClaimVault();
       return;
     }
-    const card = await createVaultPublicCard(vault);
-    const json = JSON.stringify(card);
-    setMyCardJson(json);
-    try {
-      setMyCardQrUrl(await QRCode.toDataURL(json, {
-        margin: 1,
-        width: 240,
-        color: { dark: '#111318', light: '#FFFFFF' },
-      }));
-    } catch {
-      setMyCardQrUrl('');
-    }
-    setShowMyCardModal(true);
-  };
-
-  const handleCopyMyCardJson = async () => {
-    if (!myCardJson) return;
-    try {
-      await copySensitiveText(
-        myCardJson,
-        prefs.clipboardClearSeconds ?? 30,
-        () => onNotify('Clipboard cleared automatically for security.', 'neutral')
-      );
-      onNotify('Signed v3 public card copied. Ask the recipient to compare the safety number.', 'ok');
-    } catch {
-      onNotify('Could not copy the card. Select and copy the card text manually.', 'warn');
-    }
-  };
-
-  const handleShareMyCardJson = async () => {
-    if (!myCardJson) return;
-    if (typeof navigator.share !== 'function') {
-      await handleCopyMyCardJson();
-      return;
-    }
-    try {
-      await navigator.share({ title: 'nWokspace public contact card', text: myCardJson });
-      onNotify('Public contact card shared.', 'ok');
-    } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') return;
-      await handleCopyMyCardJson();
-    }
-  };
-
-  const handlePastePeerCardFromClipboard = async () => {
-    try {
-      if (!navigator.clipboard?.readText) throw new Error('Clipboard reading is unavailable.');
-      const text = await navigator.clipboard.readText();
-      if (!text.trim()) throw new Error('Clipboard is empty.');
-      setCardInput(text);
-      onNotify('Card pasted. Check the handle before adding.', 'ok');
-    } catch {
-      onNotify('Clipboard access was unavailable. Paste the signed v3 card into the field.', 'neutral');
-    }
+    const card: VaultPublicCard = {
+      app: 'nWokspace-card',
+      version: 2,
+      handle: vault.handle,
+      keySuite: vault.keySuite,
+      signingPublicJwk: vault.signingPublicJwk,
+      exchangePublicJwk: vault.exchangePublicJwk,
+      fingerprint: vault.fingerprint,
+      createdAt: vault.createdAt,
+    };
+    await copySensitiveText(
+      JSON.stringify(card),
+      prefs.clipboardClearSeconds ?? 30,
+      () => onNotify('Clipboard cleared automatically for security.', 'neutral')
+    );
+    const secs = prefs.clipboardClearSeconds ?? 30;
+    onNotify(
+      secs > 0
+        ? `Public contact card copied (auto-clears in ${secs}s).`
+        : 'Your public contact card was copied to clipboard.',
+      'ok'
+    );
   };
 
   // Keyboard J/K navigation across threads
@@ -602,10 +877,6 @@ export const InboxModule: React.FC<InboxModuleProps> = ({
 
   const handleRetrySend = async (msg: InboxMessage) => {
     if (!msg.envelopeJson) return;
-    if (msg.attachments?.length) {
-      onNotify('This queued message has local-only file references. Remove them and create a new message before sending.', 'warn');
-      return;
-    }
     let sent = false;
     try {
       const env = JSON.parse(msg.envelopeJson) as SealedEnvelope;
@@ -631,9 +902,9 @@ export const InboxModule: React.FC<InboxModuleProps> = ({
   };
 
   const handleAddContact = async () => {
-    const parsed = await parseValidatedPeerCard(cardInput);
+    const parsed = parsePublicCard(cardInput.trim());
     if (!parsed) {
-      onNotify('Invalid or unsigned card. Ask the sender to share a fresh signed v3 card.', 'err');
+      onNotify('Invalid contact card JSON. Paste a valid Afno contact card.', 'err');
       return;
     }
     const existing = await db.contacts.where('handle').equals(parsed.handle).first();
@@ -643,8 +914,6 @@ export const InboxModule: React.FC<InboxModuleProps> = ({
           pendingKeyChange: {
             newSigningPublicJwk: parsed.signingPublicJwk,
             newExchangePublicJwk: parsed.exchangePublicJwk,
-            newKeySuite: parsed.keySuite,
-            newKeyBindingSignatureB64: parsed.keyBindingSignatureB64,
             newFingerprint: parsed.fingerprint,
             detectedAt: Date.now(),
             messagePreview: 'Imported contact card has a different safety number.',
@@ -659,43 +928,19 @@ export const InboxModule: React.FC<InboxModuleProps> = ({
         onNotify(`Key change detected for ${existing.handle}! Verify safety number.`, 'warn');
         return;
       }
-      if (existing.fingerprint === 'PENDING CARD') {
-        await db.contacts.update(existing.id, {
-          signingPublicJwk: parsed.signingPublicJwk,
-          exchangePublicJwk: parsed.exchangePublicJwk,
-          keySuite: parsed.keySuite,
-          keyBindingSignatureB64: parsed.keyBindingSignatureB64,
-          fingerprint: parsed.fingerprint,
-          verified: false,
-          trustLevel: 'unverified',
-        });
-        setCardInput('');
-        setShowAddContact(false);
-        setSelectedPeerHandle(existing.handle);
-        await loadData();
-        onNotify(`Added a key for ${existing.handle}. Compare its safety number before trusting.`, 'neutral');
-        return;
-      }
       await db.contacts.update(existing.id, {
         signingPublicJwk: parsed.signingPublicJwk,
         exchangePublicJwk: parsed.exchangePublicJwk,
         keySuite: parsed.keySuite,
-        keyBindingSignatureB64: parsed.keyBindingSignatureB64,
         fingerprint: parsed.fingerprint,
-        verified: existing.verified && existing.trustLevel === 'verified',
-        trustLevel:
-          existing.verified && existing.trustLevel === 'verified' ? 'verified' : 'unverified',
+        verified: true,
+        trustLevel: 'verified',
       });
       setCardInput('');
       setShowAddContact(false);
       setSelectedPeerHandle(existing.handle);
       await loadData();
-      onNotify(
-        existing.verified && existing.trustLevel === 'verified'
-          ? `Updated verified contact ${existing.handle}.`
-          : `Card matches ${existing.handle}. The contact is still unverified until you compare the safety number.`,
-        existing.verified && existing.trustLevel === 'verified' ? 'ok' : 'neutral'
-      );
+      onNotify(`Updated verified contact ${existing.handle}.`, 'ok');
       return;
     }
 
@@ -706,51 +951,34 @@ export const InboxModule: React.FC<InboxModuleProps> = ({
       signingPublicJwk: parsed.signingPublicJwk,
       exchangePublicJwk: parsed.exchangePublicJwk,
       keySuite: parsed.keySuite,
-      keyBindingSignatureB64: parsed.keyBindingSignatureB64,
       fingerprint: parsed.fingerprint,
-      verified: false,
-      trustLevel: 'unverified',
+      verified: true,
+      trustLevel: 'verified',
       notes: '',
       tags: [],
       pinned: false,
       previousFingerprints: [],
       addedAt: Date.now(),
+      vaultId: getActiveVaultId(),
     };
     await db.contacts.put(record);
     setCardInput('');
     setShowAddContact(false);
     setSelectedPeerHandle(record.handle);
     await loadData();
-    onNotify(`Added ${record.handle} as unverified. Compare the safety number before trusting.`, 'neutral');
+    onNotify(`Added verified peer ${record.handle}.`, 'ok');
   };
 
   const handleTrustNewKey = async (contact: ContactRecord) => {
     if (!contact.pendingKeyChange) return;
-    const pending = contact.pendingKeyChange;
-    const card = {
-      app: 'nWokspace-card' as const,
-      version: 3 as const,
-      handle: contact.handle,
-      keySuite: pending.newKeySuite ?? contact.keySuite,
-      signingPublicJwk: pending.newSigningPublicJwk,
-      exchangePublicJwk: pending.newExchangePublicJwk ?? contact.exchangePublicJwk,
-      fingerprint: pending.newFingerprint,
-      keyBindingSignatureB64: pending.newKeyBindingSignatureB64 ?? '',
-      createdAt: pending.detectedAt,
-    };
-    if (!(await verifyVaultPublicCard(card))) {
-      onNotify('The new card signature or safety number is invalid. Keep this key blocked.', 'err');
-      return;
-    }
     const prevList = Array.from(
       new Set([...(contact.previousFingerprints ?? []), contact.fingerprint])
     );
     await db.contacts.update(contact.id, {
-      signingPublicJwk: pending.newSigningPublicJwk,
-      exchangePublicJwk: pending.newExchangePublicJwk ?? contact.exchangePublicJwk,
-      keySuite: pending.newKeySuite ?? contact.keySuite,
-      keyBindingSignatureB64: pending.newKeyBindingSignatureB64,
-      fingerprint: pending.newFingerprint,
+      signingPublicJwk: contact.pendingKeyChange.newSigningPublicJwk,
+      exchangePublicJwk:
+        contact.pendingKeyChange.newExchangePublicJwk ?? contact.exchangePublicJwk,
+      fingerprint: contact.pendingKeyChange.newFingerprint,
       previousFingerprints: prevList,
       pendingKeyChange: undefined,
       verified: true,
@@ -769,73 +997,16 @@ export const InboxModule: React.FC<InboxModuleProps> = ({
     onNotify(`Kept previous key pinned for ${contact.handle}.`, 'warn');
   };
 
-  const handleConfirmContactIdentity = async (contact: ContactRecord) => {
-    if (
-      contact.pendingKeyChange ||
-      contact.trustLevel === 'changed' ||
-      contact.fingerprint === 'PENDING CARD'
-    ) return;
-    if (!contact.keyBindingSignatureB64) {
-      onNotify('Import the contact’s signed v3 card before confirming this safety number.', 'warn');
-      return;
-    }
-    const actualFingerprint = await computeFingerprint(contact.signingPublicJwk);
-    if (
-      actualFingerprint.replace(/\s+/g, '').toUpperCase() !==
-      contact.fingerprint.replace(/\s+/g, '').toUpperCase()
-      || !(await verifyVaultPublicCard({
-        app: 'nWokspace-card', version: 3, handle: contact.handle, keySuite: contact.keySuite,
-        signingPublicJwk: contact.signingPublicJwk, exchangePublicJwk: contact.exchangePublicJwk,
-        fingerprint: contact.fingerprint, keyBindingSignatureB64: contact.keyBindingSignatureB64,
-        createdAt: contact.addedAt,
-      }))
-    ) {
-      onNotify('This safety number does not match the saved signing key. Keep this contact unverified.', 'err');
-      return;
-    }
-    await db.contacts.update(contact.id, { verified: true, trustLevel: 'verified' });
-    await loadData();
-    onNotify(`Verified ${contact.handle} after safety-number confirmation.`, 'ok');
-  };
-
   const handleSendMessage = async () => {
     if (!vault) {
       onStartClaimVault();
       return;
     }
     if (!activeContact || !draftBody.trim()) return;
-    if (draftAttachments.length > 0) {
-      onNotify('Drive file references are local-only and are not delivered yet. Remove them before sending.', 'warn');
-      return;
-    }
-    if (
-      activeContact.pendingKeyChange ||
-      !activeContact.verified ||
-      activeContact.trustLevel !== 'verified' ||
-      !activeContact.keyBindingSignatureB64
-    ) {
-      onNotify('Confirm this contact’s safety number before sending an encrypted message.', 'warn');
-      return;
-    }
-    const contactCardValid = await verifyVaultPublicCard({
-      app: 'nWokspace-card',
-      version: 3,
-      handle: activeContact.handle,
-      keySuite: activeContact.keySuite,
-      signingPublicJwk: activeContact.signingPublicJwk,
-      exchangePublicJwk: activeContact.exchangePublicJwk,
-      fingerprint: activeContact.fingerprint,
-      keyBindingSignatureB64: activeContact.keyBindingSignatureB64,
-      createdAt: activeContact.addedAt,
-    });
-    if (!contactCardValid) {
-      await db.contacts.update(activeContact.id, { verified: false, trustLevel: 'unverified' });
-      await loadData();
-      onNotify('This saved contact card failed its signature check. Import a fresh signed v3 card before sending.', 'err');
-      return;
-    }
 
     try {
+      const outgoingAttachments = draftAttachments.length > 0 ? draftAttachments : undefined;
+      const timerSeconds = disappearSeconds > 0 ? disappearSeconds : undefined;
       const { envelope, messageId, nonce, timestamp } = await sealSenderEnvelope({
         senderHandle: vault.handle,
         senderFingerprint: vault.fingerprint,
@@ -848,6 +1019,8 @@ export const InboxModule: React.FC<InboxModuleProps> = ({
         threadId: activeContact.handle,
         subject: draftSubject.trim() || undefined,
         body: draftBody.trim(),
+        attachments: outgoingAttachments,
+        expiresInSeconds: timerSeconds,
       });
 
       const envelopeJson = JSON.stringify(envelope);
@@ -905,20 +1078,27 @@ export const InboxModule: React.FC<InboxModuleProps> = ({
         direction: 'out',
         subject: draftSubject.trim() || undefined,
         body: draftBody.trim(),
-        attachments: draftAttachments.length > 0 ? draftAttachments : undefined,
+        attachments: outgoingAttachments,
         timestamp,
         status,
         signatureVerified: true,
         envelopeJson,
         envelopeNonce: nonce,
+        expiresInSeconds: timerSeconds,
+        expiresAt: timerSeconds ? timestamp + timerSeconds * 1000 : undefined,
+        vaultId: getActiveVaultId(),
       };
 
       await db.messages.put(msg);
-      try {
-        window.localStorage.removeItem(`nw-draft-${activeContact.handle}`);
-      } catch {
-        // Ignore
+
+      // Stream Drive file attachments over 64 KB WebRTC channel when peer is online
+      if (outgoingAttachments && driveChannelRef.current && driveChannelRef.current.peers().length > 0) {
+        for (const att of outgoingAttachments) {
+          if (att.kind === 'doc') continue;
+          void sendAttachmentOverP2P(att);
+        }
       }
+      removeSecureDraft(`mail-${activeContact.handle}`);
       setDraftBody('');
       setDraftSubject('');
       setDraftAttachments([]);
@@ -974,6 +1154,7 @@ export const InboxModule: React.FC<InboxModuleProps> = ({
               signatureVerified: keyChanged ? false : signatureVerified,
               envelopeJson: JSON.stringify(item.envelope),
               envelopeNonce: payload.nonce,
+              vaultId: getActiveVaultId(),
             });
             await deleteBlindEnvelope(prefs.byoServer, vault.fingerprint, item.id);
             imported += 1;
@@ -1080,6 +1261,7 @@ export const InboxModule: React.FC<InboxModuleProps> = ({
         signatureVerified: keyChanged ? false : signatureVerified,
         envelopeJson: JSON.stringify(env),
         envelopeNonce: payload.nonce,
+        vaultId: getActiveVaultId(),
       });
       setEnvelopeInput('');
       setShowImportEnvelope(false);
@@ -1099,11 +1281,15 @@ export const InboxModule: React.FC<InboxModuleProps> = ({
   };
 
   const handleOpenAttachModal = async () => {
-    const nodes = await db.driveNodes.toArray();
+    const [nodes, docs] = await Promise.all([
+      safeDbQuery(() => db.driveNodes.toArray(), [], 'inbox.attach.drive'),
+      safeDbQuery(() => db.docs.orderBy('updatedAt').reverse().toArray(), [], 'inbox.attach.docs'),
+    ]);
     const files = nodes
       .filter((n) => n.type === 'file')
       .sort((a, b) => b.updatedAt - a.updatedAt);
     setDriveFiles(files);
+    setWorkspaceDocs(docs);
     setShowAttachModal(true);
   };
 
@@ -1111,6 +1297,10 @@ export const InboxModule: React.FC<InboxModuleProps> = ({
     setDraftAttachments((prev) => {
       if (prev.some((a) => a.nodeId === node.id)) {
         return prev.filter((a) => a.nodeId !== node.id);
+      }
+      if (prev.length >= MAX_ATTACHMENTS) {
+        onNotify(`Maximum ${MAX_ATTACHMENTS} attachments per message.`, 'warn');
+        return prev;
       }
       return [
         ...prev,
@@ -1120,19 +1310,137 @@ export const InboxModule: React.FC<InboxModuleProps> = ({
           size: node.size,
           mimeType: node.mimeType,
           sha256: node.sha256,
+          kind: 'drive',
         },
       ];
     });
   };
 
+  const handleToggleAttachDoc = (doc: DocRecord) => {
+    setDraftAttachments((prev) => {
+      if (prev.some((a) => a.nodeId === doc.id)) {
+        return prev.filter((a) => a.nodeId !== doc.id);
+      }
+      if (prev.length >= MAX_ATTACHMENTS) {
+        onNotify(`Maximum ${MAX_ATTACHMENTS} attachments per message.`, 'warn');
+        return prev;
+      }
+      return [
+        ...prev,
+        {
+          nodeId: doc.id,
+          docId: doc.id,
+          name: doc.title || 'Untitled Document',
+          size: doc.compactedBytesEstimate || doc.rawBytesEstimate || 0,
+          mimeType: 'application/vnd.nwokspace.doc',
+          kind: 'doc',
+        },
+      ];
+    });
+  };
+
+  const sendAttachmentOverP2P = async (att: MessageAttachmentRef) => {
+    const channel = driveChannelRef.current;
+    if (!channel || channel.peers().length === 0) {
+      onNotify('Peer is offline for direct WebRTC transfer. They must open this thread.', 'warn');
+      return;
+    }
+    const txId = `tx-${randomId(6)}`;
+    const controller = new AbortController();
+    setTransfers((prev) => [
+      {
+        id: txId,
+        fileName: att.name,
+        direction: 'send',
+        transferred: 0,
+        total: att.size,
+        speedBps: 0,
+        status: 'active',
+        abort: () => controller.abort(),
+      },
+      ...prev.slice(0, 4),
+    ]);
+    try {
+      const node = await db.driveNodes.get(att.nodeId);
+      if (!node || !node.ivB64 || !node.fileKeyB64) {
+        throw new Error('Encrypted Drive file not found locally.');
+      }
+      const cipher = await readEncryptedBlob(node.id, node.storageBackend);
+      if (!cipher) throw new Error('Encrypted blob missing from storage.');
+      const plaintext = await decryptFileOffThread(
+        cipher,
+        node.ivB64,
+        node.fileKeyB64,
+        node.id,
+        node.name
+      );
+      await channel.sendFile(
+        node.name,
+        node.mimeType,
+        plaintext,
+        (sentBytes, totalBytes, speedBps) => {
+          setTransfers((prev) =>
+            prev.map((t) =>
+              t.id === txId
+                ? { ...t, transferred: sentBytes, total: totalBytes, speedBps }
+                : t
+            )
+          );
+        },
+        controller.signal
+      );
+      setTransfers((prev) =>
+        prev.map((t) =>
+          t.id === txId
+            ? { ...t, transferred: t.total, status: 'done', verified: true, abort: undefined }
+            : t
+        )
+      );
+      onNotify(`Sent ${node.name} over WebRTC P2P.`, 'ok');
+    } catch (err) {
+      setTransfers((prev) =>
+        prev.map((t) =>
+          t.id === txId ? { ...t, status: 'error', abort: undefined } : t
+        )
+      );
+      if (!controller.signal.aborted) {
+        onNotify(err instanceof Error ? err.message : 'P2P transfer failed.', 'err');
+      }
+    }
+  };
+
+  const handleOpenOrDownloadAttachment = async (att: MessageAttachmentRef) => {
+    if (att.kind === 'doc') {
+      const targetId = att.docId ?? att.nodeId;
+      if (onOpenDoc) {
+        onOpenDoc(targetId);
+      } else {
+        onNotify(`Open "${att.name}" in Docs to view it.`, 'neutral');
+      }
+      return;
+    }
+    await handleDownloadAttachment(att);
+  };
+
   const handleDownloadAttachment = async (att: MessageAttachmentRef) => {
     try {
       const node = await db.driveNodes.get(att.nodeId);
-      if (!node || node.type !== 'file') {
+      if (!node || !node.ivB64 || !node.fileKeyB64) {
         onNotify('Referenced Drive file is no longer available locally.', 'warn');
         return;
       }
-      const plaintext = await readDecryptedDriveFile(node);
+      const cipher = await readEncryptedBlob(node.id, node.storageBackend);
+      if (!cipher) {
+        onNotify('Encrypted blob missing from local storage.', 'err');
+        return;
+      }
+      const plaintext = await decryptFileOffThread(
+        cipher,
+        node.ivB64,
+        node.fileKeyB64,
+        node.id,
+        node.name
+      );
       const blob = new Blob([plaintext], { type: node.mimeType || 'application/octet-stream' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -1170,7 +1478,9 @@ export const InboxModule: React.FC<InboxModuleProps> = ({
     <div className="flex h-full w-full overflow-hidden">
       {/* Resizable Thread List Pane */}
       <section
-        className={`${mobileShowList ? 'flex' : 'hidden'} md:flex h-full w-full md:w-[var(--list-w)] shrink-0 flex-col border-r`}
+        className={`${
+          mobileShowList ? 'nw-mobile-slide-back flex' : 'hidden'
+        } md:flex h-full w-full md:w-[var(--list-w)] shrink-0 flex-col border-r`}
         style={{
           ['--list-w' as string]: `${listWidth}px`,
           borderColor: 'var(--border-hairline)',
@@ -1206,19 +1516,101 @@ export const InboxModule: React.FC<InboxModuleProps> = ({
             </IconButton>
           </div>
 
-          <SegmentedControl
-            fullWidth
-            ariaLabel="Filter inbox threads"
-            value={filterMode}
-            onChange={setFilterMode}
-            options={[
-              { value: 'all', label: 'All' },
-              { value: 'queued', label: 'Queued' },
-              { value: 'starred', label: 'Starred' },
-              { value: 'verified', label: 'Verified' },
-            ]}
+          <MailFilterBar
+            bucket={inboxBucketFilter}
+            primaryCount={primaryThreadCount}
+            requestCount={requestThreadCount}
+            onBucketChange={setInboxBucketFilter}
+            filterMode={filterMode}
+            onFilterModeChange={setFilterMode}
+            labels={mailLabels}
+            activeLabel={activeLabel}
+            onSelectLabel={setActiveLabel}
+            onCreateLabel={(label) => {
+              if (!mailLabels.includes(label)) {
+                onUpdatePrefs?.({ mailLabels: [...mailLabels, label] });
+                onNotify(`Created label "${label}".`, 'ok');
+              }
+            }}
+            onDeleteLabel={(label) => {
+              onUpdatePrefs?.({ mailLabels: mailLabels.filter((l) => l !== label) });
+              if (activeLabel === label) setActiveLabel(null);
+            }}
           />
         </div>
+
+        <MailBulkBar
+          selectedCount={selectedPeers.length}
+          totalCount={threads.length}
+          labels={mailLabels}
+          onSelectAll={() => setSelectedPeers(threads.map((t) => t.peerHandle))}
+          onClearSelection={() => setSelectedPeers([])}
+          onBulkMarkRead={(read) => {
+            void (async () => {
+              const now = Date.now();
+              const targets = messages.filter(
+                (m) => selectedPeers.includes(m.peerHandle) && m.direction === 'in'
+              );
+              await Promise.all(
+                targets.map((m) =>
+                  db.messages.update(m.id, {
+                    readAt: read ? now : undefined,
+                    status: read ? 'read' : 'delivered',
+                  })
+                )
+              );
+              setSelectedPeers([]);
+              await loadData();
+              onNotify(
+                `Marked ${selectedPeers.length} thread${selectedPeers.length === 1 ? '' : 's'} as ${read ? 'read' : 'unread'}.`,
+                'ok'
+              );
+            })();
+          }}
+          onBulkStar={() => {
+            void (async () => {
+              const updates = selectedPeers
+                .map((peer) => messages.filter((m) => m.peerHandle === peer).slice(-1)[0])
+                .filter((m): m is InboxMessage => Boolean(m));
+              await Promise.all(
+                updates.map((m) => db.messages.update(m.id, { starred: !m.starred }))
+              );
+              setSelectedPeers([]);
+              await loadData();
+              onNotify(`Toggled star on ${updates.length} thread(s).`, 'ok');
+            })();
+          }}
+          onBulkApplyLabel={(label) => {
+            void (async () => {
+              const targets = messages.filter((m) => selectedPeers.includes(m.peerHandle));
+              await Promise.all(
+                targets.map((m) => {
+                  const next = Array.from(new Set([...(m.labels ?? []), label]));
+                  return db.messages.update(m.id, { labels: next });
+                })
+              );
+              setSelectedPeers([]);
+              await loadData();
+              onNotify(`Applied label "${label}" to selected threads.`, 'ok');
+            })();
+          }}
+          onBulkTrash={() => {
+            void (async () => {
+              let moved = 0;
+              for (const peer of selectedPeers) {
+                const threadMsgs = messages.filter((m) => m.peerHandle === peer);
+                if (threadMsgs.length > 0) {
+                  await moveThreadToTrash(peer, threadMsgs);
+                  moved += 1;
+                }
+              }
+              setSelectedPeers([]);
+              await loadData();
+              onTrashChanged();
+              onNotify(`Moved ${moved} thread${moved === 1 ? '' : 's'} to Trash.`, 'neutral');
+            })();
+          }}
+        />
 
         <div className="flex-1 overflow-y-auto p-1.5 space-y-0.5">
           {threads.length === 0 ? (
@@ -1234,8 +1626,8 @@ export const InboxModule: React.FC<InboxModuleProps> = ({
                     Add Peer Card
                   </Button>
                   <Button variant="secondary" size="sm" fullWidth onClick={() => void handleCopyMyCard()}>
-                    <Share2 className="h-3.5 w-3.5" strokeWidth={1.5} />
-                    Share My Card
+                    <Copy className="h-3.5 w-3.5" strokeWidth={1.5} />
+                    Copy My Card
                   </Button>
                 </div>
               }
@@ -1243,54 +1635,100 @@ export const InboxModule: React.FC<InboxModuleProps> = ({
           ) : (
             threads.map((t) => {
               const active = t.peerHandle === selectedPeerHandle;
+              const checked = selectedPeers.includes(t.peerHandle);
               return (
-                <button
+                <div
                   key={t.peerHandle}
-                  type="button"
-                  onClick={() => {
-                    setSelectedPeerHandle(t.peerHandle);
-                    setMobileShowList(false);
-                  }}
-                  className="flex w-full flex-col justify-center rounded-[6px] px-2.5 py-2 text-left transition-colors"
+                  className="group flex w-full items-start gap-1.5 rounded-[6px] px-2 py-2 transition-colors"
                   style={{
                     minHeight: 'var(--row-height)',
-                    backgroundColor: active ? 'var(--bg-active)' : 'transparent',
+                    backgroundColor: active ? 'var(--bg-active)' : checked ? 'var(--accent-subtle)' : 'transparent',
                     boxShadow: active ? 'inset 0 1px 0 var(--sheen-top)' : 'none',
                   }}
                 >
-                  <div className="flex w-full items-center justify-between gap-2">
-                    <span className="flex min-w-0 items-center gap-1.5">
-                      <StatusMark
-                        variant={t.verified ? 'verified' : 'unverified'}
-                        size={12}
-                      />
-                      <span
-                        className="font-mono-tabular truncate text-[12px] font-medium"
-                        style={{ color: active ? 'var(--text-primary)' : 'var(--text-secondary)' }}
-                      >
-                        {t.peerHandle}
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    aria-label={`Select thread with ${formatCleanHandle(t.peerHandle)}`}
+                    onChange={(e) => {
+                      e.stopPropagation();
+                      setSelectedPeers((prev) =>
+                        prev.includes(t.peerHandle)
+                          ? prev.filter((p) => p !== t.peerHandle)
+                          : [...prev, t.peerHandle]
+                      );
+                    }}
+                    className={`mt-1 h-4 w-4 shrink-0 cursor-pointer rounded-[3px] transition-opacity sm:h-3.5 sm:w-3.5 ${
+                      checked || selectedPeers.length > 0 ? 'opacity-100' : 'opacity-70 sm:opacity-40 sm:group-hover:opacity-100'
+                    }`}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedPeerHandle(t.peerHandle);
+                      setMobileShowList(false);
+                    }}
+                    className="flex min-w-0 flex-1 flex-col justify-center text-left"
+                  >
+                    <div className="flex w-full items-center justify-between gap-2">
+                      <span className="flex min-w-0 items-center gap-1.5">
+                        <StatusMark
+                          variant={t.verified ? 'verified' : 'unverified'}
+                          size={12}
+                        />
+                        <span
+                          className="font-mono-tabular truncate text-[12px] font-medium"
+                          style={{ color: active ? 'var(--text-primary)' : 'var(--text-secondary)' }}
+                        >
+                          {formatCleanHandle(t.peerHandle)}
+                        </span>
                       </span>
-                    </span>
-                    <span className="font-mono-tabular shrink-0 text-[10px]" style={{ color: 'var(--text-faint)' }}>
-                      {t.lastMessage ? formatRelativeTime(t.lastMessage.timestamp) : 'New'}
-                    </span>
-                  </div>
-                  <div className="mt-0.5 flex w-full items-center justify-between gap-2 pl-[18px]">
-                    <span className="truncate text-[11px]" style={{ color: 'var(--text-faint)' }}>
-                      {t.lastMessage?.body ?? 'No encrypted messages yet'}
-                    </span>
-                    {t.unread > 0 && (
-                      <span className="font-mono-tabular text-[11px] font-semibold" style={{ color: 'var(--accent)' }}>
-                        {t.unread}
+                      <span className="font-mono-tabular shrink-0 text-[10px]" style={{ color: 'var(--text-faint)' }}>
+                        {t.lastMessage ? formatRelativeTime(t.lastMessage.timestamp) : 'New'}
                       </span>
-                    )}
-                    {t.unread === 0 && t.queued > 0 && (
-                      <span className="font-mono-tabular text-[10.5px]" style={{ color: 'var(--semantic-warn)' }}>
-                        queued
+                    </div>
+                    <div className="mt-0.5 flex w-full items-center justify-between gap-2 pl-[18px]">
+                      <span className="truncate text-[11px]" style={{ color: 'var(--text-faint)' }}>
+                        {t.lastMessage?.body ?? 'No encrypted messages yet'}
                       </span>
-                    )}
-                  </div>
-                </button>
+                      {t.unread > 0 && (
+                        <span className="font-mono-tabular text-[11px] font-semibold" style={{ color: 'var(--accent)' }}>
+                          {t.unread}
+                        </span>
+                      )}
+                      {t.unread === 0 && t.queued > 0 && (
+                        <span className="font-mono-tabular text-[10.5px]" style={{ color: 'var(--semantic-warn)' }}>
+                          queued
+                        </span>
+                      )}
+                    </div>
+                    <div
+                      className="font-mono-tabular mt-0.5 flex flex-wrap items-center gap-1.5 pl-[18px] text-[10px]"
+                      style={{ color: 'var(--text-faint)' }}
+                    >
+                      <span>{t.protocolLabel}</span>
+                      {t.autoTag && (
+                        <>
+                          <span>·</span>
+                          <span style={{ color: 'var(--accent)' }}>+{t.autoTag}</span>
+                        </>
+                      )}
+                      {t.labels.map((label) => (
+                        <span
+                          key={label}
+                          className="rounded-[3px] px-1 py-px text-[9.5px]"
+                          style={{
+                            backgroundColor: 'var(--bg-surface)',
+                            color: 'var(--text-muted)',
+                            border: '1px solid var(--border-hairline)',
+                          }}
+                        >
+                          {label}
+                        </span>
+                      ))}
+                    </div>
+                  </button>
+                </div>
               );
             })
           )}
@@ -1306,8 +1744,8 @@ export const InboxModule: React.FC<InboxModuleProps> = ({
             className="flex-1"
             onClick={() => void handleCopyMyCard()}
           >
-            <Share2 className="h-3 w-3" strokeWidth={1.5} />
-            Share Card
+            <Copy className="h-3 w-3" strokeWidth={1.5} />
+            My Card
           </Button>
           <Button
             variant="secondary"
@@ -1345,7 +1783,9 @@ export const InboxModule: React.FC<InboxModuleProps> = ({
 
       {/* Main Conversation Viewport */}
       <section
-        className={`${mobileShowList ? 'hidden' : 'flex'} md:flex min-w-0 flex-1 flex-col`}
+        className={`${
+          mobileShowList ? 'hidden' : 'nw-mobile-slide-in flex'
+        } md:flex min-w-0 flex-1 flex-col`}
         style={{ backgroundColor: 'var(--bg-canvas)' }}
       >
         {!selectedPeerHandle ? (
@@ -1359,13 +1799,13 @@ export const InboxModule: React.FC<InboxModuleProps> = ({
         ) : (
           <>
             <div
-              className="flex items-center justify-between gap-3 border-b px-4 py-3 sm:px-5"
+              className="flex items-center justify-between gap-2 border-b px-3 py-2.5 sm:gap-3 sm:px-5 sm:py-3"
               style={{ borderColor: 'var(--border-hairline)' }}
             >
-              <div className="flex min-w-0 items-center gap-2.5">
+              <div className="flex min-w-0 items-center gap-1.5 sm:gap-2.5">
                 <IconButton
                   size="sm"
-                  className="md:hidden shrink-0"
+                  className="min-w-[44px] md:hidden shrink-0"
                   onClick={() => setMobileShowList(true)}
                   aria-label="Back to threads"
                   title="Back to threads"
@@ -1374,7 +1814,7 @@ export const InboxModule: React.FC<InboxModuleProps> = ({
                 </IconButton>
                 <div className="min-w-0">
                   <p className="font-mono-tabular truncate text-[13px] font-medium">
-                    {selectedPeerHandle}
+                    {formatCleanHandle(selectedPeerHandle)}
                   </p>
                   <MetaLine
                     mono
@@ -1384,6 +1824,10 @@ export const InboxModule: React.FC<InboxModuleProps> = ({
                       roomConnectedPeers.length > 0
                         ? `${roomConnectedPeers.length} live P2P`
                         : 'Async outbox',
+                      (() => {
+                        const lastMsg = activeThreadMessages[activeThreadMessages.length - 1];
+                        return lastMsg?.protocol === 'smtp' ? 'smtp · Zero-Access' : 'nostr · E2EE';
+                      })(),
                     ]}
                   />
                 </div>
@@ -1412,6 +1856,16 @@ export const InboxModule: React.FC<InboxModuleProps> = ({
                       ? 'E2EE verified'
                       : 'Sealed'}
                 </span>
+                {vault && activeContact && activeContact.fingerprint && activeContact.fingerprint !== 'PENDING CARD' && (
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    onClick={() => setSafetyCodeOpen(true)}
+                  >
+                    <ShieldCheck className="h-3 w-3" strokeWidth={1.5} />
+                    Safety Code
+                  </Button>
+                )}
                 <IconButton
                   size="xs"
                   active={threadSearchOpen}
@@ -1517,42 +1971,62 @@ export const InboxModule: React.FC<InboxModuleProps> = ({
               </div>
             )}
 
-            {activeContact &&
-              !activeContact.pendingKeyChange &&
-              activeContact.trustLevel !== 'changed' &&
-              (!activeContact.verified || activeContact.trustLevel !== 'verified') && (
-                <div
-                  className="border-b px-5 py-3"
-                  style={{ borderColor: 'var(--border-hairline)', backgroundColor: 'var(--semantic-warn-subtle)' }}
-                >
-                  {activeContact.fingerprint === 'PENDING CARD' ? (
-                    <p className="text-xs leading-relaxed" style={{ color: 'var(--text-primary)' }}>
-                      This is a contact draft without a public key. Add their card before sending encrypted messages.
-                    </p>
-                  ) : (
-                    <div className="flex flex-wrap items-center justify-between gap-3">
-                      <div className="min-w-0 text-xs">
-                        <p className="font-medium" style={{ color: 'var(--text-primary)' }}>
-                          Safety number needs confirmation
-                        </p>
-                        <p className="mt-1 leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
-                          Compare this number with {activeContact.handle} through a trusted second channel before messaging.
-                        </p>
-                        <p className="font-mono-tabular mt-1.5 break-all text-[11px]" style={{ color: 'var(--text-primary)' }}>
-                          {activeContact.fingerprint}
-                        </p>
+            {transfers.length > 0 && (
+              <div
+                className="border-b px-4 py-2 space-y-1.5"
+                style={{ borderColor: 'var(--border-hairline)', backgroundColor: 'var(--bg-rail)' }}
+              >
+                {transfers.map((tx) => {
+                  const pct = tx.total > 0 ? Math.min(100, Math.round((tx.transferred / tx.total) * 100)) : 0;
+                  return (
+                    <div key={tx.id} className="flex items-center gap-3 text-[11px]">
+                      <HardDrive className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} style={{ color: 'var(--text-faint)' }} />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="truncate font-medium" style={{ color: 'var(--text-primary)' }}>
+                            {tx.direction === 'send' ? 'Sending' : 'Receiving'} {tx.fileName}
+                          </span>
+                          <span className="font-mono-tabular shrink-0" style={{ color: tx.status === 'error' ? 'var(--semantic-err)' : tx.status === 'done' ? 'var(--semantic-ok)' : 'var(--text-faint)' }}>
+                            {tx.status === 'done' ? (
+                              <span className="inline-flex items-center gap-1">
+                                <ShieldCheck className="h-3 w-3" strokeWidth={1.5} />
+                                {tx.verified ? 'SHA-256 ok' : 'Checksum mismatch'}
+                              </span>
+                            ) : tx.status === 'error' ? (
+                              'Failed'
+                            ) : (
+                              `${pct}%${tx.speedBps > 0 ? ` · ${formatBytes(tx.speedBps)}/s` : ''}`
+                            )}
+                          </span>
+                        </div>
+                        <div className="mt-1 h-1 w-full overflow-hidden rounded-full" style={{ backgroundColor: 'var(--bg-subtle)' }}>
+                          <div
+                            className="h-full transition-all"
+                            style={{
+                              width: `${pct}%`,
+                              backgroundColor: tx.status === 'error' ? 'var(--semantic-err)' : tx.status === 'done' ? 'var(--semantic-ok)' : 'var(--accent)',
+                            }}
+                          />
+                        </div>
                       </div>
-                      <Button
-                        variant="secondary"
-                        size="xs"
-                        onClick={() => void handleConfirmContactIdentity(activeContact)}
-                      >
-                        I checked this number
-                      </Button>
+                      {tx.status === 'active' && tx.abort ? (
+                        <IconButton size="xs" aria-label="Cancel transfer" onClick={tx.abort}>
+                          <X className="h-3 w-3" strokeWidth={1.5} />
+                        </IconButton>
+                      ) : (
+                        <IconButton
+                          size="xs"
+                          aria-label="Dismiss transfer"
+                          onClick={() => setTransfers((prev) => prev.filter((item) => item.id !== tx.id))}
+                        >
+                          <X className="h-3 w-3" strokeWidth={1.5} />
+                        </IconButton>
+                      )}
                     </div>
-                  )}
-                </div>
-              )}
+                  );
+                })}
+              </div>
+            )}
 
             <div className="flex-1 space-y-3 overflow-y-auto px-4 py-5 sm:px-6">
               {visibleThreadMessages.length === 0 ? (
@@ -1565,7 +2039,7 @@ export const InboxModule: React.FC<InboxModuleProps> = ({
                 visibleThreadMessages.map((msg) => (
                   <article
                     key={msg.id}
-                    className={`max-w-[540px] rounded-[6px] p-4 ${
+                    className={`max-w-[90%] sm:max-w-[540px] rounded-[6px] p-3.5 sm:p-4 ${
                       msg.direction === 'out' ? 'nw-card-subtle ml-auto' : 'nw-card mr-auto'
                     }`}
                   >
@@ -1582,26 +2056,33 @@ export const InboxModule: React.FC<InboxModuleProps> = ({
                     </p>
                     {msg.attachments && msg.attachments.length > 0 && (
                       <div className="mt-2.5 flex flex-wrap gap-1.5">
-                        {msg.attachments.map((att) => (
-                          <button
-                            key={att.nodeId}
-                            type="button"
-                            onClick={() => void handleDownloadAttachment(att)}
-                            title={`Decrypt & download ${att.name}`}
-                            className="inline-flex max-w-full items-center gap-1.5 rounded-[6px] border px-2 py-1 text-[11px] transition-colors hover:border-[var(--border-strong)]"
-                            style={{
-                              borderColor: 'var(--border-hairline)',
-                              backgroundColor: 'var(--bg-canvas)',
-                              color: 'var(--text-secondary)',
-                            }}
-                          >
-                            <FileText className="h-3 w-3 shrink-0" strokeWidth={1.5} style={{ color: 'var(--text-faint)' }} />
-                            <span className="truncate max-w-[180px]">{att.name}</span>
-                            <span className="font-mono-tabular shrink-0" style={{ color: 'var(--text-faint)' }}>
-                              {formatBytes(att.size)}
-                            </span>
-                          </button>
-                        ))}
+                        {msg.attachments.map((att) => {
+                          const isDoc = att.kind === 'doc';
+                          return (
+                            <button
+                              key={att.nodeId}
+                              type="button"
+                              onClick={() => void handleOpenOrDownloadAttachment(att)}
+                              title={isDoc ? `Open document "${att.name}"` : `Decrypt & download ${att.name}`}
+                              className="inline-flex max-w-full items-center gap-1.5 rounded-[6px] border px-2 py-1 text-[11px] transition-colors hover:border-[var(--border-strong)]"
+                              style={{
+                                borderColor: 'var(--border-hairline)',
+                                backgroundColor: 'var(--bg-canvas)',
+                                color: 'var(--text-secondary)',
+                              }}
+                            >
+                              {isDoc ? (
+                                <FileText className="h-3 w-3 shrink-0" strokeWidth={1.5} style={{ color: 'var(--accent)' }} />
+                              ) : (
+                                <HardDrive className="h-3 w-3 shrink-0" strokeWidth={1.5} style={{ color: 'var(--text-faint)' }} />
+                              )}
+                              <span className="truncate max-w-[180px]">{att.name}</span>
+                              <span className="font-mono-tabular shrink-0" style={{ color: 'var(--text-faint)' }}>
+                                {isDoc ? 'Doc' : formatBytes(att.size)}
+                              </span>
+                            </button>
+                          );
+                        })}
                       </div>
                     )}
                     <div
@@ -1619,6 +2100,15 @@ export const InboxModule: React.FC<InboxModuleProps> = ({
                         <span>{formatRelativeTime(msg.timestamp)}</span>
                         <span>·</span>
                         <span>{msg.signatureVerified ? 'sig ok' : 'unverified'}</span>
+                        {msg.expiresAt && (
+                          <>
+                            <span>·</span>
+                            <span className="inline-flex items-center gap-1" style={{ color: 'var(--semantic-warn)' }}>
+                              <Clock className="h-3 w-3" strokeWidth={1.5} />
+                              {formatRemaining(msg.expiresAt, nowTick)}
+                            </span>
+                          </>
+                        )}
                       </span>
                       <span className="inline-flex items-center gap-2.5">
                         <button
@@ -1666,6 +2156,24 @@ export const InboxModule: React.FC<InboxModuleProps> = ({
                             Envelope
                           </button>
                         )}
+                        <button
+                          type="button"
+                          onClick={() => setConvertState({ open: true, mode: 'task', message: msg })}
+                          title="Create Board Task from message"
+                          aria-label="Create Board Task"
+                          className="inline-flex items-center gap-1 opacity-70 transition-opacity hover:opacity-100"
+                        >
+                          <Columns3 className="h-3 w-3" strokeWidth={1.5} />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConvertState({ open: true, mode: 'event', message: msg })}
+                          title="Schedule Calendar Event from message"
+                          aria-label="Schedule Calendar Event"
+                          className="inline-flex items-center gap-1 opacity-70 transition-opacity hover:opacity-100"
+                        >
+                          <Calendar className="h-3 w-3" strokeWidth={1.5} />
+                        </button>
                         <button
                           type="button"
                           onClick={() => void handleTrashMessage(msg)}
@@ -1726,7 +2234,11 @@ export const InboxModule: React.FC<InboxModuleProps> = ({
                             color: 'var(--text-secondary)',
                           }}
                         >
-                          <FileText className="h-3 w-3 shrink-0" strokeWidth={1.5} style={{ color: 'var(--text-faint)' }} />
+                          {att.kind === 'doc' ? (
+                            <FileText className="h-3 w-3 shrink-0" strokeWidth={1.5} style={{ color: 'var(--accent)' }} />
+                          ) : (
+                            <HardDrive className="h-3 w-3 shrink-0" strokeWidth={1.5} style={{ color: 'var(--text-faint)' }} />
+                          )}
                           <span className="truncate max-w-[160px]">{att.name}</span>
                           <button
                             type="button"
@@ -1741,11 +2253,6 @@ export const InboxModule: React.FC<InboxModuleProps> = ({
                         </span>
                       ))}
                     </div>
-                  )}
-                  {draftAttachments.length > 0 && (
-                    <p className="text-[11px]" style={{ color: 'var(--semantic-warn)' }}>
-                      File references stay on this device and cannot be sent yet. Remove them to send the message.
-                    </p>
                   )}
                   <Textarea
                     ref={composerRef}
@@ -1773,26 +2280,60 @@ export const InboxModule: React.FC<InboxModuleProps> = ({
                       </span>
                     </span>
                     <div className="flex items-center gap-1.5">
+                      {draftEstimatedBytes > ENVELOPE_WARN_BYTES && (
+                        <span
+                          className="font-mono-tabular inline-flex items-center gap-1"
+                          style={{ color: 'var(--semantic-warn)' }}
+                          title="Large envelopes may fail on some Nostr/MQTT relays"
+                        >
+                          <AlertTriangle className="h-3 w-3" strokeWidth={1.5} />
+                          {formatBytes(draftEstimatedBytes)} (&gt;64 KB)
+                        </span>
+                      )}
+                      <select
+                        aria-label="Disappearing message timer"
+                        value={disappearSeconds}
+                        onChange={(e) => setDisappearSeconds(Number(e.target.value))}
+                        className="h-[28px] rounded-[6px] border bg-transparent px-1.5 text-[11px] outline-none"
+                        style={{
+                          borderColor: disappearSeconds > 0 ? 'var(--semantic-warn)' : 'var(--border-hairline)',
+                          color: disappearSeconds > 0 ? 'var(--semantic-warn)' : 'var(--text-muted)',
+                        }}
+                      >
+                        {DISAPPEAR_OPTIONS.map((opt) => (
+                          <option key={opt.value} value={opt.value} style={{ backgroundColor: 'var(--bg-canvas)' }}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                      <IconButton
+                        size="sm"
+                        onClick={() => setInlineCaptureMode('photo')}
+                        title="Capture encrypted photo"
+                        aria-label="Capture photo"
+                      >
+                        <Camera className="h-3.5 w-3.5" strokeWidth={1.5} />
+                      </IconButton>
+                      <IconButton
+                        size="sm"
+                        onClick={() => setInlineCaptureMode('voice')}
+                        title="Record voice memo"
+                        aria-label="Record voice memo"
+                      >
+                        <Mic className="h-3.5 w-3.5" strokeWidth={1.5} />
+                      </IconButton>
                       <IconButton
                         size="sm"
                         onClick={() => void handleOpenAttachModal()}
-                        title="Add local Drive file reference"
-                        aria-label="Add local Drive file reference"
+                        title={`Attach Drive files or Docs (${draftAttachments.length}/${MAX_ATTACHMENTS})${p2pFilePeers.length > 0 ? ' · P2P live' : ''}`}
+                        aria-label="Attach files or documents"
                       >
                         <Paperclip className="h-3.5 w-3.5" strokeWidth={1.5} />
                       </IconButton>
                       <Button
                         variant="accent"
                         size="sm"
-                        disabled={
-                          !draftBody.trim() ||
-                          !activeContact ||
-                          !activeContact.verified ||
-                          activeContact.trustLevel !== 'verified' ||
-                          !activeContact.keyBindingSignatureB64 ||
-                          draftAttachments.length > 0 ||
-                          Boolean(activeContact.pendingKeyChange)
-                        }
+                        disabled={!draftBody.trim() || !activeContact}
                         onClick={() => void handleSendMessage()}
                       >
                         <Send className="h-3.5 w-3.5" strokeWidth={1.5} />
@@ -1807,107 +2348,62 @@ export const InboxModule: React.FC<InboxModuleProps> = ({
         )}
       </section>
 
-      {/* Right Inspector */}
-      {prefs.inspectorOpen && activeContact && (
-        <aside
-          className="hidden h-full w-[280px] shrink-0 overflow-y-auto border-l p-4 lg:block"
-          style={{
-            borderColor: 'var(--border-hairline)',
-            backgroundColor: 'var(--bg-rail)',
-          }}
-        >
-          <p className="text-[12px] font-medium" style={{ color: 'var(--text-primary)' }}>
-            Cryptographic details
-          </p>
-          <dl className="mt-4 divide-y text-xs" style={{ borderColor: 'var(--border-hairline)' }}>
-            <div className="py-2.5 first:pt-0">
-              <dt style={{ color: 'var(--text-faint)' }}>Peer handle</dt>
-              <dd className="font-mono-tabular mt-0.5 break-all">{activeContact.handle}</dd>
-            </div>
-            <div className="py-2.5">
-              <dt style={{ color: 'var(--text-faint)' }}>Signing fingerprint</dt>
-              <dd className="font-mono-tabular mt-0.5 break-all text-[11px]">{activeContact.fingerprint}</dd>
-            </div>
-            <div className="py-2.5">
-              <dt style={{ color: 'var(--text-faint)' }}>Cipher suite</dt>
-              <dd className="font-mono-tabular mt-0.5">{activeContact.keySuite}</dd>
-            </div>
-            <div className="py-2.5">
-              <dt style={{ color: 'var(--text-faint)' }}>Envelope format</dt>
-              <dd className="mt-0.5 leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
-                Sealed-Sender v3 · Ephemeral ECDH · HKDF-SHA256 · AES-256-GCM · CSPRNG padding
-              </dd>
-            </div>
-            <div className="py-2.5">
-              <dt style={{ color: 'var(--text-faint)' }}>Last padding bucket</dt>
-              <dd className="font-mono-tabular mt-0.5">
-                {(() => {
-                  const lastWithEnv = [...activeThreadMessages].reverse().find((m) => m.envelopeJson);
-                  if (!lastWithEnv?.envelopeJson) return 'No envelopes yet';
-                  try {
-                    const parsed = JSON.parse(lastWithEnv.envelopeJson) as SealedEnvelope;
-                    return parsed.bucketBytes ? `${parsed.bucketBytes} bytes (v${parsed.version})` : `Unpadded (v${parsed.version})`;
-                  } catch {
-                    return '—';
-                  }
-                })()}
-              </dd>
-            </div>
-            <div className="py-2.5">
-              <dt style={{ color: 'var(--text-faint)' }}>Replay guard</dt>
-              <dd className="mt-0.5 leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
-                16-byte CSPRNG nonce tracked in bounded local registry
-              </dd>
-            </div>
-          </dl>
-        </aside>
-      )}
-
-      {/* Share Signed Public Card Modal */}
-      <ModalFrame
-        open={showMyCardModal}
-        onClose={() => setShowMyCardModal(false)}
-        ariaLabel="Share your public contact card"
-        maxWidthClass="max-w-sm"
+      {/* Right Inspector (Docked lg+ · Slide-over drawer <1024px) */}
+      <AdaptiveInspector
+        open={Boolean(prefs.inspectorOpen && activeContact)}
+        onClose={() => onUpdatePrefs?.({ inspectorOpen: false })}
+        title="Cryptographic details"
+        widthClass="w-[280px]"
       >
-        <div className="p-5">
-          <div className="flex items-center justify-between gap-3">
-            <div>
-              <h3 className="text-[14px] font-semibold tracking-[-0.014em]">Share your contact card</h3>
-              <p className="mt-1 font-mono-tabular text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                {vault?.handle}
-              </p>
-            </div>
-            <IconButton size="xs" onClick={() => setShowMyCardModal(false)} aria-label="Close share card">
-              <X className="h-3.5 w-3.5" strokeWidth={1.5} />
-            </IconButton>
+        {activeContact && (
+          <div className="p-4">
+            <p className="text-[12px] font-medium" style={{ color: 'var(--text-primary)' }}>
+              Cryptographic details
+            </p>
+            <dl className="mt-4 divide-y text-xs" style={{ borderColor: 'var(--border-hairline)' }}>
+              <div className="py-2.5 first:pt-0">
+                <dt style={{ color: 'var(--text-faint)' }}>Peer handle</dt>
+                <dd className="font-mono-tabular mt-0.5 break-all">{formatCleanHandle(activeContact.handle)}</dd>
+              </div>
+              <div className="py-2.5">
+                <dt style={{ color: 'var(--text-faint)' }}>Signing fingerprint</dt>
+                <dd className="font-mono-tabular mt-0.5 break-all text-[11px]">{activeContact.fingerprint}</dd>
+              </div>
+              <div className="py-2.5">
+                <dt style={{ color: 'var(--text-faint)' }}>Cipher suite</dt>
+                <dd className="font-mono-tabular mt-0.5">{activeContact.keySuite}</dd>
+              </div>
+              <div className="py-2.5">
+                <dt style={{ color: 'var(--text-faint)' }}>Envelope format</dt>
+                <dd className="mt-0.5 leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+                  Sealed-Sender v3 · Ephemeral ECDH · HKDF-SHA256 · AES-256-GCM · CSPRNG padding
+                </dd>
+              </div>
+              <div className="py-2.5">
+                <dt style={{ color: 'var(--text-faint)' }}>Last padding bucket</dt>
+                <dd className="font-mono-tabular mt-0.5">
+                  {(() => {
+                    const lastWithEnv = [...activeThreadMessages].reverse().find((m) => m.envelopeJson);
+                    if (!lastWithEnv?.envelopeJson) return 'No envelopes yet';
+                    try {
+                      const parsed = JSON.parse(lastWithEnv.envelopeJson) as SealedEnvelope;
+                      return parsed.bucketBytes ? `${parsed.bucketBytes} bytes (v${parsed.version})` : `Unpadded (v${parsed.version})`;
+                    } catch {
+                      return '—';
+                    }
+                  })()}
+                </dd>
+              </div>
+              <div className="py-2.5">
+                <dt style={{ color: 'var(--text-faint)' }}>Replay guard</dt>
+                <dd className="mt-0.5 leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+                  16-byte CSPRNG nonce tracked in bounded local registry
+                </dd>
+              </div>
+            </dl>
           </div>
-          <p className="mt-3 text-xs leading-relaxed" style={{ color: 'var(--text-muted)' }}>
-            Share this signed v3 card by QR, your device share menu, or copy and paste. Ask the other person to compare the safety number before trusting it.
-          </p>
-          {myCardQrUrl ? (
-            <div className="mt-4 flex justify-center rounded-md border bg-white p-3" style={{ borderColor: 'var(--border-hairline)' }}>
-              <img src={myCardQrUrl} alt={`Signed contact card QR for ${vault?.handle ?? 'your account'}`} className="h-52 w-52" />
-            </div>
-          ) : (
-            <div className="mt-4 rounded-md border p-4 text-xs" style={{ borderColor: 'var(--border-hairline)', color: 'var(--text-muted)' }}>
-              QR could not be created. Use copy or device share instead.
-            </div>
-          )}
-          <div className="mt-4 flex flex-wrap justify-end gap-2">
-            {typeof navigator !== 'undefined' && typeof navigator.share === 'function' && (
-              <Button variant="secondary" size="sm" onClick={() => void handleShareMyCardJson()}>
-                <Share2 className="h-3.5 w-3.5" strokeWidth={1.5} />
-                Share…
-              </Button>
-            )}
-            <Button variant="primary" size="sm" onClick={() => void handleCopyMyCardJson()}>
-              <Copy className="h-3.5 w-3.5" strokeWidth={1.5} />
-              Copy card
-            </Button>
-          </div>
-        </div>
-      </ModalFrame>
+        )}
+      </AdaptiveInspector>
 
       {/* Add Peer Contact Modal */}
       <ModalFrame
@@ -1924,29 +2420,23 @@ export const InboxModule: React.FC<InboxModuleProps> = ({
             </IconButton>
           </div>
           <p className="mt-1.5 text-xs leading-relaxed" style={{ color: 'var(--text-muted)' }}>
-            Paste a signed v3 card from another nWokspace device. New cards stay unverified until you compare the safety number out of band.
+            Paste the JSON contact card copied from another Afno device&apos;s Identity Vault or Inbox.
           </p>
           <Textarea
             rows={5}
             mono
             value={cardInput}
             onChange={(e) => setCardInput(e.target.value)}
-            placeholder='{"app":"nWokspace-card","version":3,"handle":"@jordan@nwokspace.local",...}'
+            placeholder='{"app":"nWokspace-card","version":2,"handle":"jordan@afno.me",...}'
             className="mt-4"
           />
-          <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
-            <Button variant="secondary" size="sm" onClick={() => void handlePastePeerCardFromClipboard()}>
-              <Copy className="h-3.5 w-3.5" strokeWidth={1.5} />
-              Paste from clipboard
+          <div className="mt-5 flex justify-end gap-2">
+            <Button variant="ghost" size="sm" onClick={() => setShowAddContact(false)}>
+              Cancel
             </Button>
-            <div className="flex gap-2">
-              <Button variant="ghost" size="sm" onClick={() => setShowAddContact(false)}>
-                Cancel
-              </Button>
-              <Button variant="primary" size="sm" onClick={() => void handleAddContact()}>
-                Add as Unverified
-              </Button>
-            </div>
+            <Button variant="primary" size="sm" onClick={() => void handleAddContact()}>
+              Verify & Add Peer
+            </Button>
           </div>
         </div>
       </ModalFrame>
@@ -1986,36 +2476,79 @@ export const InboxModule: React.FC<InboxModuleProps> = ({
           </div>
         </div>
       </ModalFrame>
-      {/* Attach from Drive Modal */}
+      {/* Attach Files & Docs Modal */}
       <ModalFrame
         open={showAttachModal}
         onClose={() => setShowAttachModal(false)}
-        ariaLabel="Reference a file from Drive"
+        ariaLabel="Attach Drive files or documents"
         maxWidthClass="max-w-md"
       >
         <div className="p-5">
           <div className="flex items-center justify-between">
-            <h3 className="text-[13.5px] font-semibold">Reference a local Drive file</h3>
+            <h3 className="text-[13.5px] font-semibold">Attach Files &amp; Docs</h3>
             <IconButton size="xs" onClick={() => setShowAttachModal(false)} aria-label="Close">
               <X className="h-4 w-4" strokeWidth={1.5} />
             </IconButton>
           </div>
           <p className="mt-1 text-xs" style={{ color: 'var(--text-muted)' }}>
-            These are local references only. The files are not delivered to the recipient yet.
+            Up to {MAX_ATTACHMENTS} attachments per message · Linked by reference so relay envelopes stay lean (&lt;64 KB).
           </p>
+          <SegmentedControl
+            fullWidth
+            className="mt-3"
+            ariaLabel="Attachment source"
+            value={attachTab}
+            onChange={setAttachTab}
+            options={[
+              { value: 'drive', label: `Drive Files (${driveFiles.length})` },
+              { value: 'docs', label: `Documents (${workspaceDocs.length})` },
+            ]}
+          />
           <div className="mt-3 max-h-64 space-y-1 overflow-y-auto">
-            {driveFiles.length === 0 ? (
+            {attachTab === 'drive' ? (
+              driveFiles.length === 0 ? (
+                <p className="py-8 text-center text-xs" style={{ color: 'var(--text-faint)' }}>
+                  No files in Drive yet. Upload files in Drive first.
+                </p>
+              ) : (
+                driveFiles.map((file) => {
+                  const selected = draftAttachments.some((a) => a.nodeId === file.id);
+                  return (
+                    <button
+                      key={file.id}
+                      type="button"
+                      onClick={() => handleToggleAttach(file)}
+                      className="flex w-full items-center justify-between gap-2.5 rounded-[6px] border px-3 py-2 text-left text-xs transition-colors"
+                      style={{
+                        borderColor: selected ? 'var(--accent)' : 'var(--border-hairline)',
+                        backgroundColor: selected ? 'var(--bg-active)' : 'transparent',
+                      }}
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <HardDrive className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} style={{ color: 'var(--text-faint)' }} />
+                        <span className="truncate" style={{ color: 'var(--text-primary)' }}>
+                          {file.name}
+                        </span>
+                      </span>
+                      <span className="font-mono-tabular shrink-0 text-[11px]" style={{ color: selected ? 'var(--accent)' : 'var(--text-faint)' }}>
+                        {selected ? 'Attached' : formatBytes(file.size)}
+                      </span>
+                    </button>
+                  );
+                })
+              )
+            ) : workspaceDocs.length === 0 ? (
               <p className="py-8 text-center text-xs" style={{ color: 'var(--text-faint)' }}>
-                No files in Drive yet. Upload files in Drive first.
+                No documents yet. Create a document in Docs first.
               </p>
             ) : (
-              driveFiles.map((file) => {
-                const selected = draftAttachments.some((a) => a.nodeId === file.id);
+              workspaceDocs.map((doc) => {
+                const selected = draftAttachments.some((a) => a.nodeId === doc.id);
                 return (
                   <button
-                    key={file.id}
+                    key={doc.id}
                     type="button"
-                    onClick={() => handleToggleAttach(file)}
+                    onClick={() => handleToggleAttachDoc(doc)}
                     className="flex w-full items-center justify-between gap-2.5 rounded-[6px] border px-3 py-2 text-left text-xs transition-colors"
                     style={{
                       borderColor: selected ? 'var(--accent)' : 'var(--border-hairline)',
@@ -2023,26 +2556,139 @@ export const InboxModule: React.FC<InboxModuleProps> = ({
                     }}
                   >
                     <span className="flex min-w-0 items-center gap-2">
-                      <FileText className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} style={{ color: 'var(--text-faint)' }} />
+                      <FileText className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} style={{ color: selected ? 'var(--accent)' : 'var(--text-faint)' }} />
                       <span className="truncate" style={{ color: 'var(--text-primary)' }}>
-                        {file.name}
+                        {doc.title || 'Untitled Document'}
                       </span>
                     </span>
-                    <span className="font-mono-tabular shrink-0 text-[11px]" style={{ color: 'var(--text-faint)' }}>
-                      {selected ? 'Attached' : formatBytes(file.size)}
+                    <span className="font-mono-tabular shrink-0 text-[11px]" style={{ color: selected ? 'var(--accent)' : 'var(--text-faint)' }}>
+                      {selected ? 'Attached' : formatRelativeTime(doc.updatedAt)}
                     </span>
                   </button>
                 );
               })
             )}
           </div>
-          <div className="mt-4 flex justify-end">
+          <div className="mt-4 flex items-center justify-between gap-2">
+            <span className="font-mono-tabular text-[11px]" style={{ color: 'var(--text-faint)' }}>
+              {draftAttachments.length} / {MAX_ATTACHMENTS} attached
+            </span>
             <Button variant="primary" size="sm" onClick={() => setShowAttachModal(false)}>
               Done{draftAttachments.length > 0 ? ` (${draftAttachments.length})` : ''}
             </Button>
           </div>
         </div>
       </ModalFrame>
+
+      <InlineCaptureModal
+        open={inlineCaptureMode !== null}
+        mode={inlineCaptureMode ?? 'photo'}
+        onClose={() => setInlineCaptureMode(null)}
+        onCaptured={(node) => {
+          handleToggleAttach(node);
+        }}
+        onNotify={(msg, tone) => onNotify(msg, tone)}
+      />
+
+      {/* Mutual Safety Code Verification Modal */}
+      <ModalFrame
+        open={safetyCodeOpen}
+        onClose={() => setSafetyCodeOpen(false)}
+        ariaLabel="Verify mutual safety code"
+        maxWidthClass="max-w-md"
+      >
+        <div className="p-5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <ShieldCheck className="h-4 w-4" strokeWidth={1.5} style={{ color: 'var(--semantic-ok)' }} />
+              <h3 className="text-[13.5px] font-semibold">Mutual Safety Code</h3>
+            </div>
+            <IconButton size="xs" onClick={() => setSafetyCodeOpen(false)} aria-label="Close">
+              <X className="h-4 w-4" strokeWidth={1.5} />
+            </IconButton>
+          </div>
+          <p className="mt-1.5 text-xs leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+            Compare these 32 digits with{' '}
+            <span className="font-mono-tabular" style={{ color: 'var(--text-primary)' }}>
+              {activeContact ? formatCleanHandle(activeContact.handle) : ''}
+            </span>{' '}
+            on another channel. Matching digits confirm no relay swapped your public keys.
+          </p>
+          <div
+            className="nw-card-subtle mt-4 rounded-[6px] border p-4 text-center"
+            style={{ borderColor: 'var(--border-hairline)' }}
+          >
+            {safetyCodeLoading ? (
+              <p className="text-xs" style={{ color: 'var(--text-faint)' }}>
+                Computing SHA-256 fingerprint pair…
+              </p>
+            ) : safetyCode ? (
+              <p
+                className="font-mono-tabular select-all text-[17px] font-medium leading-8 tracking-widest"
+                style={{ color: 'var(--text-primary)' }}
+              >
+                {safetyCode}
+              </p>
+            ) : (
+              <p className="text-xs" style={{ color: 'var(--text-faint)' }}>
+                Both vaults need active key fingerprints to derive a safety code.
+              </p>
+            )}
+          </div>
+          {vault && activeContact && (
+            <dl className="mt-3 space-y-1.5 text-[11px]" style={{ color: 'var(--text-faint)' }}>
+              <div className="flex justify-between gap-3">
+                <dt>You ({formatCleanHandle(vault.handle)})</dt>
+                <dd className="font-mono-tabular truncate">{vault.fingerprint.slice(0, 18)}…</dd>
+              </div>
+              <div className="flex justify-between gap-3">
+                <dt>{formatCleanHandle(activeContact.handle)}</dt>
+                <dd className="font-mono-tabular truncate">{activeContact.fingerprint.slice(0, 18)}…</dd>
+              </div>
+            </dl>
+          )}
+          <div className="mt-5 flex items-center justify-between gap-2">
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={!safetyCode}
+              onClick={() => {
+                if (!safetyCode) return;
+                void navigator.clipboard.writeText(safetyCode);
+                onNotify('Safety code copied.', 'ok');
+              }}
+            >
+              <Copy className="h-3.5 w-3.5" strokeWidth={1.5} />
+              Copy Digits
+            </Button>
+            <div className="flex items-center gap-2">
+              <Button variant="ghost" size="sm" onClick={() => setSafetyCodeOpen(false)}>
+                Close
+              </Button>
+              {activeContact && (
+                <Button variant="primary" size="sm" onClick={() => void handleMarkContactVerified()}>
+                  <Check className="h-3.5 w-3.5" strokeWidth={1.5} />
+                  {activeContact.verified ? 'Verified' : 'Mark Verified'}
+                </Button>
+              )}
+            </div>
+          </div>
+        </div>
+      </ModalFrame>
+      <ConvertMessageModal
+        open={convertState.open}
+        mode={convertState.mode}
+        message={convertState.message}
+        onClose={() => setConvertState((prev) => ({ ...prev, open: false }))}
+        onConverted={(kind, title) => {
+          onNotify(
+            kind === 'task'
+              ? `Created Board task "${title}".`
+              : `Scheduled Calendar event "${title}".`,
+            'ok'
+          );
+        }}
+      />
     </div>
   );
 };

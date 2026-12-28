@@ -8,6 +8,7 @@
 import { generateEpochKeyB64, randomId } from './crypto';
 import { db } from './db';
 import type { ContactRecord, DocRecord, DriveNode } from './types';
+import { filterByVault, getActiveVaultId, withVaultScope } from './vaultScope';
 
 export interface SampleSeedResult {
   docsAdded: number;
@@ -20,9 +21,10 @@ export async function seedSampleWorkspace(ownerHandle?: string, ownerFp?: string
   const handle = ownerHandle ?? 'Local Workspace';
   const fingerprint = ownerFp ?? 'LOCAL DRAFT';
 
-  const existingDocs = await db.docs.toArray();
-  const existingContacts = await db.contacts.toArray();
-  const existingNodes = await db.driveNodes.toArray();
+  const vaultId = getActiveVaultId();
+  const existingDocs = filterByVault(await db.docs.toArray(), vaultId);
+  const existingContacts = filterByVault(await db.contacts.toArray(), vaultId);
+  const existingNodes = filterByVault(await db.driveNodes.toArray(), vaultId);
 
   const docsToAdd: DocRecord[] = [];
   const sampleTitles = new Set(existingDocs.map((d) => d.title));
@@ -148,9 +150,9 @@ export async function seedSampleWorkspace(ownerHandle?: string, ownerFp?: string
   }
 
   await db.transaction('rw', [db.docs, db.driveNodes, db.contacts], async () => {
-    if (docsToAdd.length) await db.docs.bulkPut(docsToAdd);
-    if (foldersToAdd.length) await db.driveNodes.bulkPut(foldersToAdd);
-    if (contactsToAdd.length) await db.contacts.bulkPut(contactsToAdd);
+    if (docsToAdd.length) await db.docs.bulkPut(docsToAdd.map((d) => withVaultScope(d, vaultId)));
+    if (foldersToAdd.length) await db.driveNodes.bulkPut(foldersToAdd.map((f) => withVaultScope(f, vaultId)));
+    if (contactsToAdd.length) await db.contacts.bulkPut(contactsToAdd.map((c) => withVaultScope(c, vaultId)));
   });
 
   return {

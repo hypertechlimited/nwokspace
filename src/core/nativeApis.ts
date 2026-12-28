@@ -7,18 +7,13 @@
  *  - Clipboard history persistence & DMS coordinate formatting utilities
  */
 
-import {
-  generateEpochKeyB64,
-  randomId,
-  unwrapDriveFileKey,
-  wrapDriveFileKey,
-} from './crypto';
+import { generateEpochKeyB64, randomId } from './crypto';
 import { db } from './db';
-import { readEncryptedBlob, writeEncryptedBlob } from './opfsStorage';
+import { writeEncryptedBlob } from './opfsStorage';
 import { recordDiagnostic, safeDbQuery } from './safeAsync';
-import { getSessionDek } from './sessionDek';
 import type { ClipboardEntryRecord, DriveNode } from './types';
-import { decryptFileOffThread, encryptFileOffThread } from './workerClient';
+import { filterByVault, getActiveVaultId } from './vaultScope';
+import { encryptFileOffThread } from './workerClient';
 
 // Extended File System Access API types not present in every TS lib target
 type DirectoryPickerWindow = Window & {
@@ -43,8 +38,6 @@ type PermissionCapableHandle = FileSystemHandle & {
 type IterableDirectoryHandle = FileSystemDirectoryHandle & {
   values: () => AsyncIterable<FileSystemHandle>;
 };
-
-export const MAX_DRIVE_FILE_BYTES = 64 * 1024 * 1024;
 
 export interface NativeCapabilityItem {
   id: 'fs' | 'camera' | 'microphone' | 'geolocation' | 'clipboard' | 'notifications' | 'wakelock' | 'opfs';
@@ -297,27 +290,16 @@ export async function saveBlobToEncryptedDrive(
   fileName: string,
   mimeType: string,
   blob: Blob,
-  parentId: string | null = null,
-  stableNodeId?: string
+  parentId: string | null = null
 ): Promise<DriveNode> {
-  if (!getSessionDek()) {
-    throw new Error('Unlock or create a vault before adding files to encrypted Drive.');
-  }
-  if (blob.size > MAX_DRIVE_FILE_BYTES) {
-    throw new Error('Encrypted Drive currently supports files up to 64 MiB.');
-  }
   const buffer = await blob.arrayBuffer();
   const now = Date.now();
-  const id = stableNodeId ?? `file-${randomId(8)}`;
-  if (!/^[a-zA-Z0-9_-]{1,128}$/.test(id)) {
-    throw new Error('Drive file ID is invalid.');
-  }
+  const id = `file-${randomId(8)}`;
   const { ciphertext, ivB64, fileKeyB64, sha256 } = await encryptFileOffThread(
     buffer,
     id,
     fileName
   );
-  const keyFields = await wrapDriveKeyForSession(id, fileKeyB64);
   const backend = await writeEncryptedBlob(id, ciphertext);
   const node: DriveNode = {
     id,
@@ -328,104 +310,14 @@ export async function saveBlobToEncryptedDrive(
     size: blob.size,
     sha256,
     ivB64,
-    ...keyFields,
+    fileKeyB64,
     storageBackend: backend,
     createdAt: now,
     updatedAt: now,
+    vaultId: getActiveVaultId(),
   };
   await db.driveNodes.put(node);
   return node;
-}
-
-/** Replaces a linked Drive file's encrypted payload while preserving its node identity. */
-export async function replaceEncryptedDriveFile(
-  node: DriveNode,
-  file: File,
-  nextName = node.name
-): Promise<DriveNode> {
-  if (node.type !== 'file') throw new Error('Only Drive files can be synchronized.');
-  if (!getSessionDek()) {
-    throw new Error('Unlock the vault before updating files in encrypted Drive.');
-  }
-  if (file.size > MAX_DRIVE_FILE_BYTES) {
-    throw new Error('Encrypted Drive currently supports files up to 64 MiB.');
-  }
-  const buffer = await file.arrayBuffer();
-  const encrypted = await encryptFileOffThread(buffer, node.id, nextName);
-  const keyFields = await wrapDriveKeyForSession(node.id, encrypted.fileKeyB64);
-  const storageBackend = await writeEncryptedBlob(node.id, encrypted.ciphertext);
-  const updated: DriveNode = {
-    ...node,
-    name: nextName,
-    mimeType: file.type || node.mimeType || 'application/octet-stream',
-    size: file.size,
-    sha256: encrypted.sha256,
-    ivB64: encrypted.ivB64,
-    fileKeyB64: undefined,
-    wrappedFileKeyB64: undefined,
-    wrappedFileKeyIvB64: undefined,
-    fileKeyWrapVersion: undefined,
-    ...keyFields,
-    storageBackend,
-    updatedAt: Date.now(),
-  };
-  await db.driveNodes.put(updated);
-  return updated;
-}
-
-/** Re-encrypts a file when its name changes because the filename is bound into file AAD. */
-export async function renameEncryptedDriveFile(node: DriveNode, nextName: string): Promise<DriveNode> {
-  if (node.type !== 'file' || !nextName.trim()) {
-    throw new Error('A non-empty name is required to rename a Drive file.');
-  }
-  const plaintext = await readDecryptedDriveFile(node);
-  const file = new File([plaintext], nextName, { type: node.mimeType });
-  return replaceEncryptedDriveFile(node, file, nextName);
-}
-
-async function wrapDriveKeyForSession(
-  nodeId: string,
-  rawFileKeyB64: string
-): Promise<Pick<DriveNode, 'fileKeyB64' | 'wrappedFileKeyB64' | 'wrappedFileKeyIvB64' | 'fileKeyWrapVersion'>> {
-  const dek = getSessionDek();
-  if (!dek) {
-    throw new Error('Unlock or create a vault before adding files to encrypted Drive.');
-  }
-  return wrapDriveFileKey(rawFileKeyB64, nodeId, dek);
-}
-
-async function resolveDriveFileKey(node: DriveNode): Promise<string> {
-  if (node.wrappedFileKeyB64 && node.wrappedFileKeyIvB64 && node.fileKeyWrapVersion === 1) {
-    const dek = getSessionDek();
-    if (!dek) throw new Error('Unlock the vault to open this protected Drive file.');
-    return unwrapDriveFileKey(
-      node.wrappedFileKeyB64,
-      node.wrappedFileKeyIvB64,
-      node.id,
-      dek
-    );
-  }
-
-  if (!node.fileKeyB64) throw new Error('Drive file key metadata is missing.');
-  const dek = getSessionDek();
-  if (dek) {
-    const wrapped = await wrapDriveFileKey(node.fileKeyB64, node.id, dek);
-    const migrated: DriveNode = { ...node, ...wrapped };
-    delete migrated.fileKeyB64;
-    await db.driveNodes.put(migrated);
-  }
-  return node.fileKeyB64;
-}
-
-/** Reads and authenticates the plaintext for a local Drive file. */
-export async function readDecryptedDriveFile(node: DriveNode): Promise<ArrayBuffer> {
-  if (node.type !== 'file' || !node.ivB64) {
-    throw new Error('Drive file encryption metadata is missing.');
-  }
-  const ciphertext = await readEncryptedBlob(node.id, node.storageBackend);
-  if (!ciphertext) throw new Error('Encrypted Drive file is missing from local storage.');
-  const fileKeyB64 = await resolveDriveFileKey(node);
-  return decryptFileOffThread(ciphertext, node.ivB64, fileKeyB64, node.id, node.name);
 }
 
 export function escapeDocHtml(text: string): string {
@@ -449,6 +341,7 @@ export async function createDocWithSeed(
   window.sessionStorage.setItem(`nw-doc-seed-${id}`, html);
   await db.docs.put({
     id,
+    vaultId: getActiveVaultId(),
     title,
     roomId: `nw-doc-${randomId(8)}`,
     epoch: 1,
@@ -521,19 +414,18 @@ export async function addClipboardHistoryEntry(
   if (!cleaned) return null;
   return safeDbQuery(
     async () => {
+      const scopeId = getActiveVaultId();
       const entry: ClipboardEntryRecord = {
         id: `clip-${randomId(8)}`,
         text,
         source,
         pinned: false,
         createdAt: Date.now(),
+        vaultId: scopeId,
       };
       await db.clipboardHistory.put(entry);
-      const unpinned = await db.clipboardHistory
-        .orderBy('createdAt')
-        .reverse()
-        .filter((item) => !item.pinned)
-        .toArray();
+      const all = await db.clipboardHistory.orderBy('createdAt').reverse().toArray();
+      const unpinned = filterByVault(all, scopeId).filter((item) => !item.pinned);
       if (unpinned.length > limit) {
         const overflow = unpinned.slice(limit).map((i) => i.id);
         await db.clipboardHistory.bulkDelete(overflow);

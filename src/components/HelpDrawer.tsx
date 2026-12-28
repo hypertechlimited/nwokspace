@@ -17,6 +17,7 @@ interface HelpDrawerProps {
   };
   onNavigate: (mod: WorkspaceModule) => void;
   onStartClaimVault: () => void;
+  onOpenVisualizer?: () => void;
   onWorkspaceSeeded?: () => void;
   onNotify: (msg: string, tone?: 'neutral' | 'ok' | 'warn' | 'err') => void;
 }
@@ -34,8 +35,8 @@ const HELP_GUIDES: HelpGuide[] = [
   {
     id: 'getting-started',
     category: 'Basics',
-    title: 'How nWokspace works without a server',
-    body: 'Workspace records live in this browser using IndexedDB and OPFS. Inbox envelopes and Drive file contents are encrypted for transfer or storage. Local Inbox records and Docs edit history remain readable to the unlocked app in this browser profile. Shared Docs use an invite link with an epoch key; anyone with the current link can edit. Protect the browser profile and keep an encrypted backup.',
+    title: 'How Afno works without a server',
+    body: 'Everything—your identity keys, messages, Calendar, collaborative Docs, encrypted files, optional plugins like Harness, and 30-day Trash—lives directly in your browser using IndexedDB and OPFS. Public Nostr or MQTT relays only exchange WebRTC handshakes; your content flows peer-to-peer and stays end-to-end encrypted.',
     actionLabel: 'Open Identity Vault',
     actionModule: 'vault',
   },
@@ -43,7 +44,7 @@ const HELP_GUIDES: HelpGuide[] = [
     id: 'p2p-offline',
     category: 'Sync & Messaging',
     title: 'Offline messages & live peer sync',
-    body: 'Live messaging and document co-editing require both devices to be online at the same time. When a peer is offline, Inbox queues an encrypted envelope locally and also keeps a readable local message record in this browser. You can export the envelope manually or connect an optional BYO Server blind dropbox.',
+    body: 'Because there is no central database, live messaging and document co-editing require both devices to be online at the same time. When a peer is offline, Inbox queues Sealed-Sender v3 envelopes locally. You can export the JSON envelope manually, or connect an optional BYO Server blind dropbox.',
     actionLabel: 'Open Inbox',
     actionModule: 'inbox',
   },
@@ -51,7 +52,7 @@ const HELP_GUIDES: HelpGuide[] = [
     id: 'safety-numbers',
     category: 'Security',
     title: 'Safety numbers & key-change alerts',
-    body: 'Use Share my card to show a QR code, copy the signed card, or send it through your device share menu. Add Contact can paste a card directly or read it from your clipboard. A v3 card signs the exchange key and includes a signing-key fingerprint. Imported cards stay unverified until you compare the safety number; a changed key blocks sending until you review it out of band.',
+    body: 'Every contact card pins a signing key fingerprint. If an incoming message or card arrives with a different key for the same handle, Afno Workspace shows an alert comparing the Old and New safety numbers. Verify out-of-band before choosing Trust New Key.',
     actionLabel: 'Open Contacts',
     actionModule: 'contacts',
   },
@@ -59,23 +60,15 @@ const HELP_GUIDES: HelpGuide[] = [
     id: 'trash-recovery',
     category: 'Data Safety',
     title: '30-day Trash & automatic cleanup',
-    body: 'Deleting a Doc, Drive file/folder, Inbox message, or Contact moves its records to Trash for 30 days. Local encrypted Drive blobs and document history are retained when their storage is available. Restore does not replace a backup; verify important files after restoring.',
+    body: 'Deleting a Doc, Drive file/folder, Mail message, or Contact moves it to Trash for 30 days. Encrypted blobs and edit histories stay intact so Restore brings everything back completely. Expired items purge automatically when Afno Workspace opens.',
     actionLabel: 'Open Trash',
     actionModule: 'trash',
-  },
-  {
-    id: 'mounted-folder-sync',
-    category: 'Drive & Sync',
-    title: 'Mounted folder sync and conflicts',
-    body: 'Sync Now checks mounted files and encrypted Drive copies. Auto sync runs once a minute only while the Drive screen is open and this tab is visible; the browser does not keep syncing after it closes. Files over 64 MiB are skipped. Deletions and renames on either side are not propagated automatically; missing local paths keep the Drive copy for manual review. When both file contents change, choose the local version, the Drive version, or keep one at each endpoint.',
-    actionLabel: 'Open Drive',
-    actionModule: 'drive',
   },
   {
     id: 'byo-server',
     category: 'Self-Hosting',
     title: 'Connecting your own server API (BYO)',
-    body: 'Have a VPS, Cloudflare Worker, PocketBase, or Node/Python API? Enable Custom Server API in Settings. It uses a tiny 3-endpoint contract (/v1/health, /v1/dropbox/:tag, /v1/backups/:vaultId) that only ever sees encrypted ciphertext and salted SHA-256 tags—never plaintext.',
+    body: 'Self-host the supported Express + SQLite backend in self-host/ and connect it in Settings. It exposes the versioned v3.1 API (/v1/health, /v1/capabilities, /v1/tokens, /v1/devices, /v1/dropbox, /v1/backups, /v1/blobs, /v1/sync, /v1/shares, /v1/bridge/probe, /v1/mcp/proxy, and WS /v1/ws). Production fails closed without authentication.',
     actionLabel: 'Configure in Settings',
     actionModule: 'settings',
   },
@@ -83,13 +76,13 @@ const HELP_GUIDES: HelpGuide[] = [
     id: 'github-pages',
     category: 'Hosting',
     title: 'Running on GitHub Pages',
-    body: 'nWokspace builds as a 100% static HTTPS web app and works on GitHub Pages with zero backend. Enable Pages (GitHub Actions source) in your repository settings—the included deploy workflow sets the correct subpath automatically so icons and offline caching work cleanly.',
+    body: 'Afno Workspace builds as a static HTTPS web app and works on GitHub Pages with zero backend. Enable Pages (GitHub Actions source) in your repository settings—the included deploy workflow sets the correct subpath automatically so icons and offline caching work cleanly.',
   },
   {
     id: 'backups',
     category: 'Data Safety',
     title: 'Protecting against cleared browser data',
-    body: 'Clearing browser site data deletes local IndexedDB/OPFS storage. Request persistent storage in Identity Vault and regularly export a passphrase-encrypted workspace snapshot. Backups include message and document records, Drive ciphertext, and document update history, but they do not restore account identity keys or mounted-folder permissions.',
+    body: 'Clearing browser site data deletes local IndexedDB/OPFS storage. Request persistent storage in Identity Vault and regularly export passphrase-encrypted backups (v3 JSON snapshots or per-document .nwdoc.json files).',
     actionLabel: 'Export Backup',
     actionModule: 'vault',
   },
@@ -101,6 +94,7 @@ const SHORTCUTS: { keys: string[]; label: string }[] = [
   { keys: ['Ctrl', '\\'], label: 'Toggle Focus Mode' },
   { keys: ['G', 'H / M'], label: 'Go to Home or Capture' },
   { keys: ['G', 'I / D / F'], label: 'Go to Inbox, Docs, or Drive' },
+  { keys: ['G', 'L'], label: 'Go to Calendar (or G+A if Harness enabled)' },
   { keys: ['G', 'C / V / S'], label: 'Go to Contacts, Vault, or Settings' },
   { keys: ['J / K'], label: 'Move down / up in lists' },
   { keys: ['/'], label: 'Insert block in Docs editor' },
@@ -114,6 +108,7 @@ export const HelpDrawer: React.FC<HelpDrawerProps> = ({
   checklist,
   onNavigate,
   onStartClaimVault,
+  onOpenVisualizer,
   onWorkspaceSeeded,
   onNotify,
 }) => {
@@ -157,7 +152,7 @@ export const HelpDrawer: React.FC<HelpDrawerProps> = ({
     },
     {
       done: checklist.hasByoServer,
-      label: 'Optional: connect your own encrypted server API',
+      label: 'Optional: connect your own zero-knowledge server API',
       action: () => {
         onNavigate('settings');
         onClose();
@@ -255,7 +250,17 @@ export const HelpDrawer: React.FC<HelpDrawerProps> = ({
                   </button>
                 ))}
               </div>
-              <div className="mt-3">
+              <div className="mt-3 flex flex-col gap-2">
+                {onOpenVisualizer && (
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    fullWidth
+                    onClick={onOpenVisualizer}
+                  >
+                    Interactive Flow: How Afno Works
+                  </Button>
+                )}
                 <Button
                   variant="secondary"
                   size="sm"
