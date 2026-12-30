@@ -13,9 +13,24 @@ function collectRuntimeErrors(page: import('@playwright/test').Page): string[] {
       text.includes('@vite/client') ||
       text.includes('ws://127.0.0.1:24678') ||
       text.includes('sha256-/AO8vAagk08SqUGxY96ci/dGyTDsuoetPOJYMn7sc+E=') ||
-      text.includes('wss://nostr.')
+      text.includes('wss://nostr.') ||
+      text.includes('wss://relay.guggero.org/') ||
+      text.includes('wss://yabu.me/') ||
+      text.includes('wss://relay.nostr.com/')
     ) {
       return;
+    }
+    if (
+      text.includes('ERR_NAME_NOT_RESOLVED') ||
+      text.includes('ERR_FAILED')
+    ) {
+      const locationUrl = msg.location().url;
+      if (
+        !locationUrl ||
+        !['127.0.0.1', 'localhost'].includes(new URL(locationUrl).hostname)
+      ) {
+        return;
+      }
     }
     errors.push(text);
   });
@@ -66,7 +81,7 @@ test.describe('Phase 1 Golden Path: Morning Brief to Share', () => {
     await expect(sidebar.getByRole('button', { name: /^Harness/i })).toBeVisible();
 
     // 3. Run Tier 1 Workspace Summary & Tier 2 Draft Workspace Digest
-    await expect(page.getByText(/Workspace Summary/i)).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Workspace Summary', exact: true })).toBeVisible();
     await page.getByRole('button', { name: /^Run$/i }).first().click();
     await page.waitForTimeout(300);
 
@@ -77,7 +92,7 @@ test.describe('Phase 1 Golden Path: Morning Brief to Share', () => {
     await page.waitForTimeout(400);
 
     // 4. Verify Tier 3 Human Approval Gate blocks destructive action when denied
-    await runButtons.nth(3).click();
+    await page.getByRole('button', { name: /^Request$/i }).click();
     const gateDialog = page.getByRole('dialog', { name: /Tier 3 approval required/i });
     await expect(gateDialog).toBeVisible();
     await gateDialog.getByRole('button', { name: /^Deny$/i }).click();
@@ -86,9 +101,10 @@ test.describe('Phase 1 Golden Path: Morning Brief to Share', () => {
     // 5. Inspect append-only Audit ledger
     await page.getByRole('button', { name: /Audit & Results/i }).click();
     await expect(page.getByText(/Append-only audit ledger/i)).toBeVisible();
-    await expect(page.getByText(/workspace_summary/i)).toBeVisible();
-    await expect(page.getByText(/draft_digest_doc/i)).toBeVisible();
-    await expect(page.getByText(/denied/i)).toBeVisible();
+    await expect(page.getByText('Workspace Summary', { exact: true }).last()).toBeVisible();
+    await expect(page.getByText('Draft Workspace Digest', { exact: true }).last()).toBeVisible();
+    await expect(page.getByText(/Purge All Trash/i).last()).toBeVisible();
+    await expect(page.getByText(/Blocked by human approval gate/i).last()).toBeVisible();
 
     // 6. Navigate back to Home and confirm Harness card updated
     await sidebar.getByRole('button', { name: /^Home$/i }).click();

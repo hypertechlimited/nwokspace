@@ -27,7 +27,7 @@ ENV NODE_ENV=production \
     AFNO_SQLITE_SYNC=FULL
 
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends curl \
+  && apt-get install -y --no-install-recommends curl python3 make g++ \
   && rm -rf /var/lib/apt/lists/*
 
 COPY package.json package-lock.json ./

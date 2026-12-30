@@ -49,7 +49,13 @@ wait_for_health() {
 }
 
 echo "==> [1/9] Validating self-host Compose configuration"
-docker compose --env-file "$ROOT_DIR/self-host/.env.example" -f "$ROOT_DIR/self-host/docker-compose.yml" config -q
+if docker compose version >/dev/null 2>&1; then
+  docker compose --env-file "$ROOT_DIR/self-host/.env.example" -f "$ROOT_DIR/self-host/docker-compose.yml" config -q
+elif command -v docker-compose >/dev/null 2>&1; then
+  docker-compose --env-file "$ROOT_DIR/self-host/.env.example" -f "$ROOT_DIR/self-host/docker-compose.yml" config -q
+else
+  echo "WARNING: Docker Compose unavailable; skipping compose configuration validation" >&2
+fi
 
 echo "==> [2/9] Building production image ($IMAGE_TAG)"
 docker build -f "$ROOT_DIR/self-host/Dockerfile" -t "$IMAGE_TAG" "$ROOT_DIR"
