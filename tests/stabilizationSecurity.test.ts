@@ -165,11 +165,11 @@ test('operational health payload omits unproven zeroKnowledge assertion', () => 
   assert.ok(payload.retentionLimits);
 });
 
-test('standalone self-host server fails closed when started in production without auth', async () => {
+test('authoritative server bundle fails closed when started in production without auth', async () => {
   const dir = mkTempDir('afno-sh-failclosed-');
   try {
     const exitCode = await new Promise<number | null>((resolve) => {
-      const child = spawn('node', ['self-host/server.mjs'], {
+      const child = spawn(process.execPath, ['dist-server/server.mjs'], {
         env: {
           ...process.env,
           NODE_ENV: 'production',

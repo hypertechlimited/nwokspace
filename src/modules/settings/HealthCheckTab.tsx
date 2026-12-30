@@ -13,6 +13,7 @@ import {
   probeNativeCapabilities,
   type NativeCapabilityItem,
 } from '../../core/nativeApis';
+import { MODULE_MATURITY_LIST, TIER_LABELS } from '../../core/moduleRegistry';
 import {
   clearDiagnostics,
   pruneStaleNonces,
@@ -358,6 +359,68 @@ export const HealthCheckTab: React.FC<HealthCheckTabProps> = ({ prefs, onNotify 
           </div>
         </SectionCard>
       )}
+
+      {/* Module Maturity & Verification Matrix */}
+      <SectionCard
+        title="Module Maturity & Verification Status"
+        description="Honest quality tiers for all 17 workspace modules. Beta and Lab modules remain visible for exploration and are hardened incrementally toward Core E2E verification."
+      >
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-xs">
+            <thead>
+              <tr
+                className="border-b text-[11px] font-medium"
+                style={{ borderColor: 'var(--border-hairline)', color: 'var(--text-faint)' }}
+              >
+                <th className="px-5 py-2.5">Module</th>
+                <th className="px-3 py-2.5">Tier</th>
+                <th className="px-3 py-2.5">E2E</th>
+                <th className="px-3 py-2.5">Local Storage</th>
+                <th className="px-5 py-2.5">Notes</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y" style={{ borderColor: 'var(--border-hairline)' }}>
+              {MODULE_MATURITY_LIST.map((mod) => (
+                <tr key={mod.id} style={{ borderColor: 'var(--border-hairline)' }}>
+                  <td className="whitespace-nowrap px-5 py-2.5 font-medium" style={{ color: 'var(--text-primary)' }}>
+                    {mod.label}
+                  </td>
+                  <td className="whitespace-nowrap px-3 py-2.5">
+                    <span
+                      className="font-mono-tabular rounded-[4px] border px-1.5 py-0.5 text-[10px] uppercase tracking-[0.04em]"
+                      style={{
+                        borderColor:
+                          mod.tier === 'core' ? 'var(--semantic-ok)' : 'var(--border-hairline)',
+                        color:
+                          mod.tier === 'core' ? 'var(--semantic-ok)' : 'var(--text-muted)',
+                      }}
+                    >
+                      {TIER_LABELS[mod.tier]}
+                    </span>
+                  </td>
+                  <td
+                    className="whitespace-nowrap px-3 py-2.5 font-mono-tabular text-[11px]"
+                    style={{
+                      color: mod.e2eCovered ? 'var(--semantic-ok)' : 'var(--text-faint)',
+                    }}
+                  >
+                    {mod.e2eCovered ? 'Verified' : 'Pending'}
+                  </td>
+                  <td
+                    className="whitespace-nowrap px-3 py-2.5 font-mono-tabular text-[11px] capitalize"
+                    style={{ color: 'var(--text-secondary)' }}
+                  >
+                    {mod.localPersistence}
+                  </td>
+                  <td className="px-5 py-2.5" style={{ color: 'var(--text-muted)' }}>
+                    {mod.notes}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </SectionCard>
 
       {/* Recent Captured Runtime Errors */}
       <SectionCard

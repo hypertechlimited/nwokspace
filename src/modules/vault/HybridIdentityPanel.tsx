@@ -10,6 +10,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { db, formatRelativeTime } from '../../core/db';
+import { toSafeErrorMessage } from '../../core/safeError';
 import { filterByVault, getActiveVaultId } from '../../core/vaultScope';
 import { randomId } from '../../core/crypto';
 import {
@@ -224,7 +225,7 @@ export const HybridIdentityPanel: React.FC<HybridIdentityPanelProps> = ({
       onVaultUpdated?.(updated);
       onNotify(`Upgraded identity to ${fullHandle}. Your vault data stays intact.`, 'ok');
     } catch (err) {
-      setUpgradeError(err instanceof Error ? err.message : 'Could not complete handle upgrade.');
+      setUpgradeError(toSafeErrorMessage(err, 'Could not complete handle upgrade.', 'identity.upgrade'));
     } finally {
       setClaimingUpgrade(false);
     }
@@ -297,7 +298,7 @@ export const HybridIdentityPanel: React.FC<HybridIdentityPanelProps> = ({
         'ok'
       );
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Could not update discoverability.', 'err');
+      onNotify(toSafeErrorMessage(err, 'Could not update discoverability.', 'identity.discoverability'), 'err');
     } finally {
       setTogglingDiscoverable(false);
     }

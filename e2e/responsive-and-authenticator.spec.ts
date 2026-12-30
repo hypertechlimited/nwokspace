@@ -13,7 +13,16 @@ test.describe('Responsive Adaptive Layout & Vault Authenticator E2E', () => {
         text.includes('@vite/client') ||
         text.includes('ws://127.0.0.1:24678') ||
         text.includes('sha256-/AO8vAagk08SqUGxY96ci/dGyTDsuoetPOJYMn7sc+E=') ||
-        text.includes('wss://nostr.')
+        text.includes('wss://nostr.') ||
+        text.includes('wss://relay.guggero.org/') ||
+        text.includes('wss://yabu.me/') ||
+        text.includes('wss://relay.nostr.com/')
+      ) {
+        return;
+      }
+      if (
+        text.includes('ERR_NAME_NOT_RESOLVED') &&
+        !['127.0.0.1', 'localhost'].includes(new URL(msg.location().url || 'http://127.0.0.1').hostname)
       ) {
         return;
       }
@@ -155,11 +164,12 @@ test.describe('Responsive Adaptive Layout & Vault Authenticator E2E', () => {
     await expect(page.getByText('287 082')).toBeVisible();
 
     // Verify Quick Copy strip on Home and Wallet
-    await page.getByRole('button', { name: /^Home$/i }).first().click();
+    const sidebar = page.getByRole('navigation', { name: 'Workspace modules' });
+    await sidebar.getByRole('button', { name: /^Home$/i }).click();
     await expect(page.getByRole('region', { name: 'Quick 2FA Authenticator codes' })).toBeVisible();
     await expect(page.getByText('287 082')).toBeVisible();
 
-    await page.getByRole('button', { name: /^Wallet$/i }).first().click();
+    await sidebar.getByRole('button', { name: /^Wallet(?:\s+(?:Lab|Beta|Core))?$/i }).click();
     await expect(page.getByRole('region', { name: 'Quick 2FA Authenticator codes' })).toBeVisible();
     await expect(page.getByText('287 082')).toBeVisible();
 

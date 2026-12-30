@@ -1,16 +1,16 @@
 {
   "name": "afno-sync-server",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "private": true,
   "type": "module",
-  "description": "Standalone zero-knowledge Afno Workspace Express + SQLite (WAL) + WebSocket sync backend.",
+  "description": "Authoritative zero-knowledge Afno Workspace Express + SQLite (WAL) + WebSocket sync backend.",
   "scripts": {
-    "start": "node server.mjs"
+    "start": "node ../dist-server/server.mjs"
   },
   "dependencies": {
-    "better-sqlite3": "^12.4.1",
+    "better-sqlite3": "^13.2.0",
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
-    "ws": "^8.18.3"
+    "ws": "^8.23.4"
   }
 }

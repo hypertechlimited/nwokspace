@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import { randomId } from '../../core/crypto';
 import { db, formatBytes, formatRelativeTime } from '../../core/db';
+import { toSafeErrorMessage } from '../../core/safeError';
 import { filterByVault, getActiveVaultId } from '../../core/vaultScope';
 import {
   executeBatchSync,
@@ -163,7 +164,7 @@ export const MountedFoldersView: React.FC<MountedFoldersViewProps> = ({
       } catch (err) {
         recordDiagnostic('fs.readDir', err);
         if (mountedRef.current) {
-          setFsError(err instanceof Error ? err.message : 'Unable to read folder contents.');
+          setFsError(toSafeErrorMessage(err, 'Unable to read folder contents.', 'mountedFolders.read'));
         }
       } finally {
         if (mountedRef.current) setLoading(false);
@@ -204,8 +205,11 @@ export const MountedFoldersView: React.FC<MountedFoldersViewProps> = ({
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') return;
       recordDiagnostic('fs.mount', err);
-      const msg =
-        err instanceof Error ? err.message : 'Could not mount folder in this browser frame.';
+      const msg = toSafeErrorMessage(
+        err,
+        'Could not mount folder in this browser frame.',
+        'mountedFolders.mount'
+      );
       setFsError(msg);
       onNotify(msg, 'warn');
     }

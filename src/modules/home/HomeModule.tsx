@@ -171,8 +171,11 @@ export const HomeModule: React.FC<HomeModuleProps> = ({
         expanded.slice(0, 4).map((occ) => ({ ...occ.base, date: occ.occurrenceDate }))
       );
     } catch (err) {
+      if (typeof console !== 'undefined') {
+        console.error('[home.loadOverview]', err);
+      }
       if (!mountedRef.current) return;
-      setLoadError(err instanceof Error ? err.message : 'Unable to load workspace overview.');
+      setLoadError('Unable to load workspace overview. Try again or inspect Settings → Health Check.');
     } finally {
       if (mountedRef.current) setLoading(false);
     }
@@ -448,6 +451,8 @@ export const HomeModule: React.FC<HomeModuleProps> = ({
         {/* Error Recovery Banner */}
         {loadError && (
           <div
+            role="alert"
+            aria-live="polite"
             className="flex items-center justify-between gap-3 rounded-[6px] border px-4 py-3 text-xs"
             style={{
               borderColor: 'var(--semantic-err)',
@@ -455,7 +460,7 @@ export const HomeModule: React.FC<HomeModuleProps> = ({
               color: 'var(--semantic-err)',
             }}
           >
-            <span>Could not load overview: {loadError}</span>
+            <span>{loadError}</span>
             <Button variant="secondary" size="xs" onClick={() => void loadOverview()}>
               Retry
             </Button>

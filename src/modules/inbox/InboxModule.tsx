@@ -28,6 +28,7 @@ import {
   X,
 } from 'lucide-react';
 import { ConvertMessageModal } from '../../components/inbox/ConvertMessageModal';
+import { toSafeErrorMessage } from '../../core/safeError';
 import {
   deleteBlindEnvelope,
   pullBlindEnvelopes,
@@ -1111,7 +1112,7 @@ export const InboxModule: React.FC<InboxModuleProps> = ({
         status === 'sent' ? 'ok' : 'neutral'
       );
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Failed to encrypt message.', 'err');
+      onNotify(toSafeErrorMessage(err, 'Failed to encrypt message.', 'inbox.encrypt'), 'err');
     }
   };
 
@@ -1173,7 +1174,7 @@ export const InboxModule: React.FC<InboxModuleProps> = ({
         }
       } catch (err) {
         if (!silent) {
-          onNotify(err instanceof Error ? err.message : 'Dropbox sync failed.', 'err');
+          onNotify(toSafeErrorMessage(err, 'Dropbox sync failed.', 'inbox.dropboxSync'), 'err');
         }
       } finally {
         setSyncingDropbox(false);
@@ -1404,7 +1405,7 @@ export const InboxModule: React.FC<InboxModuleProps> = ({
         )
       );
       if (!controller.signal.aborted) {
-        onNotify(err instanceof Error ? err.message : 'P2P transfer failed.', 'err');
+        onNotify(toSafeErrorMessage(err, 'P2P transfer failed.', 'inbox.p2pTransfer'), 'err');
       }
     }
   };

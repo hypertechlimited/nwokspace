@@ -27,6 +27,7 @@ import {
 } from 'lucide-react';
 import { copySensitiveText } from '../../core/clipboard';
 import { db, formatRelativeTime } from '../../core/db';
+import { toSafeErrorMessage } from '../../core/safeError';
 import { safeDbQuery, useMountedRef } from '../../core/safeAsync';
 import { downloadTextFile } from '../../core/selfHost';
 import { hasSessionDek } from '../../core/sessionDek';
@@ -759,7 +760,7 @@ export const VaultAutofillPanel: React.FC<VaultAutofillPanelProps> = ({
       setMigrateOpen(false);
       onNotify(`Exported ${entries.length} AES-256-GCM encrypted 2FA tokens.`, 'ok');
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Migration export failed.', 'err');
+      onNotify(toSafeErrorMessage(err, 'Migration export failed.', 'vaultAutofill.export'), 'err');
     } finally {
       setMigrateWorking(false);
     }
@@ -788,7 +789,7 @@ export const VaultAutofillPanel: React.FC<VaultAutofillPanelProps> = ({
       const entries = await importEncryptedAuthenticatorBundle(migrateFileJson, migratePassphrase);
       setMigratePreview(entries);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Wrong passphrase or corrupted bundle.', 'err');
+      onNotify(toSafeErrorMessage(err, 'Wrong passphrase or corrupted bundle.', 'vaultAutofill.import'), 'err');
     } finally {
       setMigrateWorking(false);
     }

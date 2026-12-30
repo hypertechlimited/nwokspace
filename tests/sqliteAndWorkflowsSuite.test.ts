@@ -184,11 +184,11 @@ test('Self-host generators emit Express + SQLite Docker Compose bundle with zero
   assert.match(dockerfile, /USER node/);
 });
 
-test('Standalone /self-host/server.mjs enforces Bearer token auth and reports SQLite health', async () => {
+test('Authoritative dist-server/server.mjs enforces Bearer token auth and reports SQLite health', async () => {
   const dir = mkTempDir('afno-standalone-');
   const port = 34567;
   const token = 'test-bearer-secret-12345';
-  const child = spawn('node', ['self-host/server.mjs'], {
+  const child = spawn(process.execPath, ['dist-server/server.mjs'], {
     env: {
       ...process.env,
       PORT: String(port),

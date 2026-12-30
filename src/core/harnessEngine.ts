@@ -14,10 +14,68 @@ import { purgeExpiredTrash } from './trash';
 import type { HarnessRunRecord, HarnessTier } from './types';
 import { filterByVault, getActiveVaultId } from './vaultScope';
 
+export type EgressClass = 'local-memory' | 'loopback' | 'external-https';
+
 export interface HarnessApprovalRequest {
   tool: string;
   tier: HarnessTier;
   description: string;
+  egressClass: EgressClass;
+  destination: string;
+  byteCount?: number;
+  snippetPreview?: string;
+}
+
+export interface EndpointClassification {
+  ok: boolean;
+  egressClass?: EgressClass;
+  normalized?: string;
+  reason?: string;
+}
+
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
+
+export function classifyEndpointEgress(rawUrl: string): EndpointClassification {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed) {
+    return { ok: false, reason: 'Endpoint URL is required.' };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, reason: 'Endpoint URL is not a valid URL.' };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, reason: 'Embedded credentials in endpoint URLs are not allowed.' };
+  }
+  const normalized = parsed.toString().replace(/\/+$/, '');
+  const host = parsed.hostname.toLowerCase();
+  const isLoopback = LOOPBACK_HOSTS.has(host);
+
+  if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+    if (isLoopback) {
+      return { ok: true, egressClass: 'loopback', normalized };
+    }
+    if (parsed.protocol === 'https:') {
+      return { ok: true, egressClass: 'external-https', normalized };
+    }
+    return {
+      ok: false,
+      reason: 'Plaintext http:// is blocked for non-loopback hosts. Use https:// or localhost.',
+    };
+  }
+  return { ok: false, reason: `Unsupported protocol "${parsed.protocol}". Use http://localhost or https://.` };
+}
+
+export function computeUtf8ByteLength(text: string): number {
+  return new TextEncoder().encode(text).byteLength;
+}
+
+export function summarizeApprovalSnippet(text: string, maxChars = 240): string {
+  const compact = text.trim();
+  if (compact.length <= maxChars) return compact;
+  return `${compact.slice(0, maxChars)}…`;
 }
 
 export interface HarnessToolDef {
@@ -90,6 +148,8 @@ export async function executeHarnessTool(
       tool: def.label,
       tier: def.tier,
       description: def.description,
+      egressClass: 'local-memory',
+      destination: 'Local IndexedDB Vault',
     });
     if (!approved) {
       const run = await recordHarnessRun(
@@ -195,9 +255,45 @@ export async function executeHarnessTool(
 export async function runLocalOllamaPrompt(
   baseUrl: string,
   model: string,
-  prompt: string
+  prompt: string,
+  requestApproval?: (req: HarnessApprovalRequest) => Promise<boolean>
 ): Promise<HarnessRunRecord> {
-  const endpoint = `${baseUrl.replace(/\/+$/, '')}/api/generate`;
+  const check = classifyEndpointEgress(baseUrl);
+  if (!check.ok || !check.normalized || !check.egressClass) {
+    return recordHarnessRun(
+      `Ollama (${model || 'llama3.2'})`,
+      3,
+      'denied',
+      check.reason || 'Blocked invalid endpoint URL.'
+    );
+  }
+
+  const byteCount = computeUtf8ByteLength(prompt);
+  const label = `Ollama (${model || 'llama3.2'})`;
+  if (requestApproval) {
+    const approved = await requestApproval({
+      tool: label,
+      tier: check.egressClass === 'external-https' ? 3 : 2,
+      description:
+        check.egressClass === 'external-https'
+          ? 'This sends your plaintext prompt to an external HTTPS host outside this device.'
+          : 'This sends your prompt to a local loopback model server on this machine.',
+      egressClass: check.egressClass,
+      destination: check.normalized,
+      byteCount,
+      snippetPreview: summarizeApprovalSnippet(prompt),
+    });
+    if (!approved) {
+      return recordHarnessRun(
+        label,
+        3,
+        'denied',
+        `Blocked by scoped approval gate (${byteCount} B -> ${check.egressClass}).`
+      );
+    }
+  }
+
+  const endpoint = `${check.normalized}/api/generate`;
   const controller = new AbortController();
   const timeout = window.setTimeout(() => controller.abort(), 12_000);
   try {
@@ -208,23 +304,23 @@ export async function runLocalOllamaPrompt(
       signal: controller.signal,
     });
     if (!resp.ok) {
-      throw new Error(`HTTP ${resp.status} from ${baseUrl}`);
+      throw new Error(`HTTP ${resp.status}`);
     }
     const data = (await resp.json()) as { response?: string };
     const text = (data.response || '').trim();
     return recordHarnessRun(
-      `Ollama (${model || 'llama3.2'})`,
-      1,
+      label,
+      check.egressClass === 'external-https' ? 3 : 1,
       'completed',
-      text.slice(0, 140) || 'Empty response from local model.',
-      text
+      text.slice(0, 140) || 'Empty response from model.',
+      `egress=${check.egressClass} bytes=${byteCount}\n\n${text}`
     );
   } catch {
     return recordHarnessRun(
-      `Ollama (${model || 'llama3.2'})`,
+      label,
       1,
       'offline',
-      `Could not reach ${baseUrl}. Run Ollama locally with OLLAMA_ORIGINS="*".`
+      `Could not reach ${check.normalized}. If using local Ollama, scope OLLAMA_ORIGINS to your workspace origin.`
     );
   } finally {
     window.clearTimeout(timeout);

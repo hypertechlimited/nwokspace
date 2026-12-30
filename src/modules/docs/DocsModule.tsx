@@ -8,6 +8,7 @@ import TaskItem from '@tiptap/extension-task-item';
 import { Table, TableRow, TableHeader, TableCell } from '@tiptap/extension-table';
 import { EncryptedPhotoNode } from '../../components/docs/EncryptedPhotoNode';
 import { PhotoEmbedPicker } from '../../components/docs/PhotoEmbedPicker';
+import { toSafeErrorMessage } from '../../core/safeError';
 import {
   AlignCenter,
   ArrowLeft,
@@ -2580,7 +2581,7 @@ export const DocsModule: React.FC<DocsModuleProps> = ({
                       await loadDocs();
                       onNotify('Document locked with passphrase.', 'ok');
                     })
-                    .catch((err) => onNotify(err instanceof Error ? err.message : 'Failed to lock doc.', 'err'))
+                    .catch((err) => onNotify(toSafeErrorMessage(err, 'Failed to lock doc.', 'docs.lock'), 'err'))
                     .finally(() => setLockBusy(false));
                 }}
               >
@@ -2626,7 +2627,7 @@ export const DocsModule: React.FC<DocsModuleProps> = ({
                   setShowInsertMediaModal(false);
                   onNotify('Inserted GPS snapshot card.', 'ok');
                 },
-                (err) => onNotify(err.message || 'Location permission denied.', 'warn')
+                (err) => onNotify(toSafeErrorMessage(err, 'Location permission denied.', 'docs.geo'), 'warn')
               );
             }}
           >

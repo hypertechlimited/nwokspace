@@ -1,6 +1,5 @@
 {
   "name": "nWokspace",
   "description": "Local-first, zero-knowledge @username@domain productivity suite with Identity Vault, encrypted Inbox, collaborative CRDT Docs, and P2P Drive.",
-  "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+  "requestFramePermissions": []
 }
