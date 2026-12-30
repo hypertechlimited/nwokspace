@@ -22,6 +22,12 @@ DELTA_ID="delta-smoke-01"
 
 cleanup() {
   local rc=$?
+  if [[ "$rc" -ne 0 ]]; then
+    echo "=== Primary container logs ===" >&2
+    docker logs "$CONTAINER_PRIMARY" >&2 2>&1 || true
+    echo "=== Restored container logs ===" >&2
+    docker logs "$CONTAINER_RESTORED" >&2 2>&1 || true
+  fi
   docker rm -f "$CONTAINER_PRIMARY" "$CONTAINER_RESTORED" >/dev/null 2>&1 || true
   docker image rm -f "$IMAGE_TAG" >/dev/null 2>&1 || true
   rm -rf "$TMP_DIR" >/dev/null 2>&1 || true
@@ -111,6 +117,8 @@ curl -fsS -X POST "http://127.0.0.1:${PORT_PRIMARY}/v1/sync/${VAULT_ID}/deltas" 
 
 echo "==> [6/9] Creating coordinated SQLite + blob backup"
 docker stop "$CONTAINER_PRIMARY" >/dev/null
+# Ensure host runner can read SQLite WAL and blobs created by container uid 1000 (`node`)
+docker run --rm --user 0:0 -v "$TMP_DIR:/work" "$IMAGE_TAG" chmod -R a+rwX /work/data >/dev/null
 (
   cd "$ROOT_DIR"
   AFNO_DATA_DIR="$TMP_DIR/data" AFNO_DB_PATH="$TMP_DIR/data/afno.sqlite" \
@@ -131,7 +139,7 @@ echo "==> [8/9] Verifying clean restore into disposable directory"
   cd "$ROOT_DIR"
   npx tsx scripts/restore-verify.ts "$TMP_DIR/backup/gen-01" --restore-to "$TMP_DIR/restored" >/dev/null
 )
-chmod -R 777 "$TMP_DIR/restored"
+docker run --rm --user 0:0 -v "$TMP_DIR:/work" "$IMAGE_TAG" chown -R 1000:1000 /work/restored >/dev/null
 
 echo "==> [9/9] Booting fresh container on restored data and asserting byte-identical reads"
 docker run -d --name "$CONTAINER_RESTORED" \

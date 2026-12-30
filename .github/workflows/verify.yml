@@ -32,11 +32,14 @@ jobs:
       - name: Typecheck app and tests
         run: npm run typecheck && npm run typecheck:tests
 
+      - name: Build server bundle for integration tests
+        run: npm run build:server
+
       - name: Run unit, security, parity, and recovery tests
         run: npm test
 
-      - name: Build client and server bundles
-        run: npm run build && npm run build:server
+      - name: Build client bundle
+        run: npm run build
 
       - name: Validate self-host Compose configuration
         run: docker compose --env-file self-host/.env.example -f self-host/docker-compose.yml config -q
