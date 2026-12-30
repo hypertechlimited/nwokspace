@@ -22,6 +22,7 @@ import { HybridIdentityPanel } from './HybridIdentityPanel';
 import { VaultAutofillPanel, type AutofillTab } from './VaultAutofillPanel';
 import { VaultProfilesPanel } from './VaultProfilesPanel';
 import { BrandMark, KeySuiteMark, StatusMark } from '../../components/ui/marks';
+import { toSafeErrorMessage } from '../../core/safeError';
 import {
   Button,
   EmptyState,
@@ -461,7 +462,7 @@ export const VaultModule: React.FC<VaultModuleProps> = ({
       setBackupPassphrase('');
       onNotify('Full encrypted vault archive uploaded to your sync server.', 'ok');
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Server backup upload failed.', 'err');
+      onNotify(toSafeErrorMessage(err, 'Server backup upload failed.', 'vault.backupUpload'), 'err');
     } finally {
       setExporting(false);
       setBackupProgress(null);
@@ -486,7 +487,7 @@ export const VaultModule: React.FC<VaultModuleProps> = ({
         'ok'
       );
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Could not fetch/decrypt server backup.', 'err');
+      onNotify(toSafeErrorMessage(err, 'Could not fetch/decrypt server backup.', 'vault.backupFetch'), 'err');
     } finally {
       setExporting(false);
     }
@@ -509,7 +510,7 @@ export const VaultModule: React.FC<VaultModuleProps> = ({
         'ok'
       );
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Incremental delta sync failed.', 'err');
+      onNotify(toSafeErrorMessage(err, 'Incremental delta sync failed.', 'vault.deltaSync'), 'err');
     } finally {
       setSyncingDeltas(false);
     }

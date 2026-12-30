@@ -34,6 +34,38 @@ export function normalizeLookupHandle(raw: string, defaultDomain = 'afno.me'): s
   return `${clean}@${defaultDomain}`;
 }
 
+const ALLOWED_DIRECTORY_SOURCES = new Set(['local-directory', 'webfinger', 'nip05']);
+
+export function validateResolvedPerson(
+  requestedHandle: string,
+  candidate: unknown
+): { ok: boolean; person?: ResolvedDirectoryPerson; reason?: string } {
+  if (!candidate || typeof candidate !== 'object') {
+    return { ok: false, reason: 'Invalid directory response payload.' };
+  }
+  const c = candidate as Record<string, unknown>;
+  const signingPublicJwk = c.signingPublicJwk as Record<string, unknown> | undefined;
+  if (!signingPublicJwk || typeof signingPublicJwk.kty !== 'string' || !signingPublicJwk.kty) {
+    return { ok: false, reason: 'Directory record is missing a valid signing public key.' };
+  }
+  const fingerprint = typeof c.fingerprint === 'string' ? c.fingerprint.trim() : '';
+  if (fingerprint.length < 8) {
+    return { ok: false, reason: 'Directory record is missing a valid key fingerprint.' };
+  }
+  const source = typeof c.source === 'string' ? c.source : '';
+  if (!ALLOWED_DIRECTORY_SOURCES.has(source)) {
+    return { ok: false, reason: 'Directory record returned an unrecognized source.' };
+  }
+  const expected = normalizeLookupHandle(requestedHandle);
+  const returned = normalizeLookupHandle(
+    typeof c.handle === 'string' ? c.handle : typeof c.canonical === 'string' ? c.canonical : ''
+  );
+  if (!expected || !returned || expected !== returned) {
+    return { ok: false, reason: 'Directory record handle did not match the requested username.' };
+  }
+  return { ok: true, person: candidate as ResolvedDirectoryPerson };
+}
+
 export async function lookupPersonByUsername(
   rawHandle: string,
   byoServer?: ByoServerConfig,
@@ -69,8 +101,15 @@ export async function lookupPersonByUsername(
       person?: ResolvedDirectoryPerson;
       message?: string;
     };
-    if (data.found && data.person?.signingPublicJwk) {
-      return { found: true, person: data.person };
+    if (data.found && data.person) {
+      const checked = validateResolvedPerson(handle, data.person);
+      if (!checked.ok || !checked.person) {
+        return {
+          found: false,
+          message: checked.reason || 'Directory response failed client-side verification.',
+        };
+      }
+      return { found: true, person: checked.person };
     }
     return {
       found: false,
@@ -110,7 +149,7 @@ export async function toggleHandleDiscoverability(params: {
       return { ok: false, error: body.error || `Request failed (${res.status}).` };
     }
     return { ok: true };
-  } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : 'Network error.' };
+  } catch {
+    return { ok: false, error: 'Could not reach directory service. Check connection and try again.' };
   }
 }

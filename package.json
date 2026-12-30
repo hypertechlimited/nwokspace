@@ -15,13 +15,13 @@
     "typecheck:tests": "tsc -p tsconfig.test.json --noEmit",
     "test": "tsx --test \"tests/**/*.test.ts\"",
     "test:e2e": "playwright test",
+    "test:selfhost-smoke": "bash scripts/selfhost-smoke.sh",
     "audit": "npm audit --audit-level=high",
     "backup": "tsx scripts/backup.ts",
     "restore:verify": "tsx scripts/restore-verify.ts",
     "verify": "npm run typecheck && npm run typecheck:tests && npm test && npm run build"
   },
   "dependencies": {
-    "@google/genai": "^2.4.0",
     "@tailwindcss/vite": "^4.3.3",
     "@tiptap/extension-collaboration": "^3.35.3",
     "@tiptap/extension-placeholder": "^3.35.3",

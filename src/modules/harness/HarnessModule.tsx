@@ -21,6 +21,7 @@ import {
 } from '../../core/harnessEngine';
 import {
   HARNESS_RECIPES,
+  applyToolSchemaPinning,
   defaultPolicyForRisk,
   discoverMcpTools,
   encryptMcpToken,
@@ -159,14 +160,23 @@ export const HarnessModule: React.FC<HarnessModuleProps> = ({
     setCallingOllama(true);
     try {
       onUpdatePrefs({ ollamaUrl: ollamaUrl.trim(), ollamaModel: ollamaModel.trim() });
-      const run = await runLocalOllamaPrompt(ollamaUrl.trim(), ollamaModel.trim(), prompt.trim());
-      setPrompt('');
+      const run = await runLocalOllamaPrompt(
+        ollamaUrl.trim(),
+        ollamaModel.trim(),
+        prompt.trim(),
+        requestApproval
+      );
+      if (run.status !== 'denied') {
+        setPrompt('');
+      }
       await refresh();
       onNotify(
         run.status === 'completed'
           ? 'Local Ollama run logged.'
-          : 'Ollama endpoint unreachable — logged as offline.',
-        run.status === 'completed' ? 'ok' : 'warn'
+          : run.status === 'denied'
+            ? run.summary
+            : 'Ollama endpoint unreachable — logged as offline.',
+        run.status === 'completed' ? 'ok' : run.status === 'denied' ? 'neutral' : 'warn'
       );
     } finally {
       setCallingOllama(false);
@@ -224,15 +234,12 @@ export const HarnessModule: React.FC<HarnessModuleProps> = ({
     setSyncingServerId(server.id);
     try {
       const res = await discoverMcpTools(server, prefs.byoServer);
-      const nextPolicies: Record<string, McpToolPolicy> = { ...server.toolPolicies };
-      for (const tool of res.tools) {
-        if (!nextPolicies[tool.name]) {
-          nextPolicies[tool.name] = defaultPolicyForRisk(tool.riskLevel);
-        }
-      }
+      const pinned = res.ok
+        ? await applyToolSchemaPinning(server.discoveredTools, server.toolPolicies, res.tools)
+        : null;
       await db.mcpServers.update(server.id, {
-        discoveredTools: res.ok ? res.tools : server.discoveredTools,
-        toolPolicies: nextPolicies,
+        discoveredTools: pinned ? pinned.tools : server.discoveredTools,
+        toolPolicies: pinned ? pinned.policies : server.toolPolicies,
         lastSyncedAt: Date.now(),
         lastError: res.ok ? undefined : res.error,
         updatedAt: Date.now(),
@@ -240,9 +247,11 @@ export const HarnessModule: React.FC<HarnessModuleProps> = ({
       await refresh();
       onNotify(
         res.ok
-          ? `Discovered ${res.tools.length} tool(s) from ${server.name}.`
+          ? pinned && pinned.driftedTools.length > 0
+            ? `Schema drift detected on ${pinned.driftedTools.join(', ')} — approval reset to ask.`
+            : `Discovered ${res.tools.length} tool(s) from ${server.name}.`
           : res.error || 'Could not reach MCP server.',
-        res.ok ? 'ok' : 'warn'
+        pinned && pinned.driftedTools.length > 0 ? 'warn' : res.ok ? 'ok' : 'warn'
       );
     } finally {
       setSyncingServerId(null);
@@ -783,19 +792,86 @@ export const HarnessModule: React.FC<HarnessModuleProps> = ({
         )}
       </ModalFrame>
 
-      {/* Built-In Tier 3 Human Approval Gate Modal */}
-      <ModalFrame open={Boolean(approvalReq)} onClose={() => resolveApproval(false)} ariaLabel="Tier 3 approval required" maxWidthClass="max-w-sm">
+      {/* Scoped Approval Card (Tier 3 / AI Egress Gate) */}
+      <ModalFrame open={Boolean(approvalReq)} onClose={() => resolveApproval(false)} ariaLabel="Tier 3 approval required" maxWidthClass="max-w-md">
         <div className="space-y-4 p-5">
-          <div className="flex items-center gap-2 text-[14px] font-semibold">
-            <ShieldAlert className="h-4 w-4" strokeWidth={1.5} style={{ color: 'var(--semantic-err)' }} />
-            <span>Tier 3 approval gate</span>
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-[14px] font-semibold">
+              <ShieldAlert
+                className="h-4 w-4 shrink-0"
+                strokeWidth={1.5}
+                style={{
+                  color:
+                    approvalReq?.egressClass === 'external-https'
+                      ? 'var(--semantic-err)'
+                      : 'var(--semantic-warn)',
+                }}
+              />
+              <span>Scoped Approval Card</span>
+            </div>
+            {approvalReq?.egressClass && (
+              <span
+                className="font-mono-tabular rounded-[4px] border px-1.5 py-0.5 text-[10px] uppercase tracking-[0.04em]"
+                style={{
+                  borderColor:
+                    approvalReq.egressClass === 'external-https'
+                      ? 'var(--semantic-err)'
+                      : 'var(--border-hairline)',
+                  color:
+                    approvalReq.egressClass === 'external-https'
+                      ? 'var(--semantic-err)'
+                      : 'var(--text-muted)',
+                }}
+              >
+                {approvalReq.egressClass === 'local-memory'
+                  ? 'LOCAL ONLY'
+                  : approvalReq.egressClass === 'loopback'
+                    ? 'LOOPBACK'
+                    : 'EXTERNAL HTTPS'}
+              </span>
+            )}
           </div>
           <p className="text-[12.5px] leading-relaxed" style={{ color: 'var(--text-muted)' }}>
-            Harness requests permission to run <strong>{approvalReq?.tool}</strong>. {approvalReq?.description}
+            Harness requests permission to run <strong style={{ color: 'var(--text-primary)' }}>{approvalReq?.tool}</strong>.{' '}
+            {approvalReq?.description}
           </p>
+          {approvalReq && (
+            <div
+              className="space-y-1.5 rounded-[6px] border p-3 text-[11.5px]"
+              style={{ borderColor: 'var(--border-hairline)', backgroundColor: 'var(--bg-rail)' }}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span style={{ color: 'var(--text-faint)' }}>Destination</span>
+                <span className="font-mono-tabular truncate" style={{ color: 'var(--text-primary)' }}>
+                  {approvalReq.destination}
+                </span>
+              </div>
+              {typeof approvalReq.byteCount === 'number' && (
+                <div className="flex items-center justify-between gap-2">
+                  <span style={{ color: 'var(--text-faint)' }}>Payload size</span>
+                  <span className="font-mono-tabular" style={{ color: 'var(--text-primary)' }}>
+                    {approvalReq.byteCount} bytes
+                  </span>
+                </div>
+              )}
+            </div>
+          )}
+          {approvalReq?.snippetPreview && (
+            <div className="space-y-1">
+              <p className="text-[11px] font-medium" style={{ color: 'var(--text-faint)' }}>
+                Plaintext snippet leaving memory
+              </p>
+              <pre
+                className="font-mono-tabular max-h-36 overflow-auto whitespace-pre-wrap break-words rounded-[6px] border p-2.5 text-[11px]"
+                style={{ borderColor: 'var(--border-hairline)', backgroundColor: 'var(--bg-rail)' }}
+              >
+                {approvalReq.snippetPreview}
+              </pre>
+            </div>
+          )}
           <div className="flex justify-end gap-2">
             <Button variant="ghost" size="sm" onClick={() => resolveApproval(false)}>Deny</Button>
-            <Button variant="primary" size="sm" onClick={() => resolveApproval(true)}>Approve &amp; Execute</Button>
+            <Button variant="primary" size="sm" onClick={() => resolveApproval(true)}>Approve Once</Button>
           </div>
         </div>
       </ModalFrame>

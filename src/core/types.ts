@@ -752,6 +752,10 @@ export interface McpToolSchema {
   description: string;
   inputSchema?: Record<string, unknown>;
   riskLevel: McpToolRisk;
+  /** Optional SHA-256 hex digest of normalized tool definition (rug-pull drift detection). */
+  schemaSha256?: string;
+  /** True when a previously pinned tool schema changed during re-sync. */
+  schemaChanged?: boolean;
 }
 
 export interface McpServerRecord {

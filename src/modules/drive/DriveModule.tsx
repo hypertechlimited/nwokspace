@@ -25,6 +25,7 @@ import {
 } from 'lucide-react';
 import { randomId } from '../../core/crypto';
 import { db, formatBytes, formatRelativeTime } from '../../core/db';
+import { toSafeErrorMessage } from '../../core/safeError';
 import {
   createEncryptedShareLink,
   decryptShareEnvelopeWithFragment,
@@ -585,7 +586,7 @@ export const DriveModule: React.FC<DriveModuleProps> = ({
       );
       onNotify(`Sent ${node.name} in 64KB chunks over WebRTC.`, 'ok');
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Transfer aborted.', 'warn');
+      onNotify(toSafeErrorMessage(err, 'Transfer aborted.', 'drive.transfer'), 'warn');
     }
   };
 
@@ -887,7 +888,7 @@ export const DriveModule: React.FC<DriveModuleProps> = ({
         node,
         envelope: null,
         loading: false,
-        error: err instanceof Error ? err.message : 'Failed to create encrypted share link.',
+        error: toSafeErrorMessage(err, 'Failed to create encrypted share link.', 'drive.shareCreate'),
         verifyStatus: 'idle',
         role,
         ttl,
@@ -919,7 +920,7 @@ export const DriveModule: React.FC<DriveModuleProps> = ({
           ? {
               ...prev,
               verifyStatus: 'error',
-              verifyMessage: err instanceof Error ? err.message : 'Round-trip decryption failed.',
+              verifyMessage: toSafeErrorMessage(err, 'Round-trip decryption failed.', 'drive.shareVerify'),
             }
           : prev
       );

@@ -36,6 +36,7 @@ import {
 } from 'lucide-react';
 import { formatBytes, getStorageStatus } from '../core/db';
 import { formatCleanHandle, GUEST_DEMO_HANDLE } from '../core/hybridIdentity';
+import { MODULE_MATURITY, TIER_LABELS } from '../core/moduleRegistry';
 import { isHarnessEnabled } from '../core/pluginSdk';
 import type { HarnessPrefs, VaultRecord, WorkspaceMode, WorkspaceModule } from '../core/types';
 import { subscribeTelemetry, type RoomTelemetry } from '../transport/trysteroService';
@@ -303,6 +304,8 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
               {group.items.map(({ id, label, icon: Icon }) => {
                 const active = activeModule === id;
                 const count = id === 'inbox' ? unreadCount : id === 'trash' ? trashCount : 0;
+                const tier = MODULE_MATURITY[id]?.tier ?? 'core';
+                const showTierBadge = !isCollapsed && tier !== 'core' && count === 0;
                 return (
                   <button
                     key={id}
@@ -337,6 +340,17 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
                         style={{ color: id === 'inbox' ? 'var(--accent)' : 'var(--text-faint)' }}
                       >
                         {count}
+                      </span>
+                    )}
+                    {showTierBadge && (
+                      <span
+                        className="font-mono-tabular rounded-[4px] border px-1 py-0.5 text-[9.5px] leading-none uppercase tracking-[0.04em]"
+                        style={{
+                          borderColor: 'var(--border-hairline)',
+                          color: 'var(--text-faint)',
+                        }}
+                      >
+                        {TIER_LABELS[tier]}
                       </span>
                     )}
                   </button>

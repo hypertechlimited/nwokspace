@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import { copySensitiveText } from '../../core/clipboard';
 import { db, formatBytes, formatRelativeTime } from '../../core/db';
+import { toSafeErrorMessage } from '../../core/safeError';
 import {
   addClipboardHistoryEntry,
   buildGeoUri,
@@ -183,9 +184,11 @@ export const CaptureModule: React.FC<CaptureModuleProps> = ({
         recordDiagnostic('camera.start', err);
         if (mountedRef.current) {
           setCameraError(
-            err instanceof Error
-              ? err.message
-              : 'Camera permission was denied or no camera device was found.'
+            toSafeErrorMessage(
+              err,
+              'Camera permission was denied or no camera device was found.',
+              'capture.camera'
+            )
           );
         }
       }
@@ -479,7 +482,7 @@ export const CaptureModule: React.FC<CaptureModuleProps> = ({
       recordDiagnostic('voice.start', err);
       if (mountedRef.current) {
         setVoiceError(
-          err instanceof Error ? err.message : 'Microphone permission was denied.'
+          toSafeErrorMessage(err, 'Microphone permission was denied.', 'capture.voice')
         );
       }
     }
@@ -578,7 +581,7 @@ export const CaptureModule: React.FC<CaptureModuleProps> = ({
       (err) => {
         recordDiagnostic('geo.current', err);
         if (!mountedRef.current) return;
-        setGeoError(err.message || 'Unable to acquire GPS fix.');
+        setGeoError(toSafeErrorMessage(err, 'Unable to acquire GPS fix.', 'capture.geo'));
         setGeoBusy(false);
       },
       { enableHighAccuracy: true, timeout: 12_000, maximumAge: 10_000 }
@@ -602,7 +605,7 @@ export const CaptureModule: React.FC<CaptureModuleProps> = ({
       (err) => {
         recordDiagnostic('geo.watch', err);
         if (mountedRef.current) {
-          setGeoError(err.message || 'Location watch error.');
+          setGeoError(toSafeErrorMessage(err, 'Location watch error.', 'capture.geoWatch'));
           stopGeoWatch();
         }
       },

@@ -83,6 +83,73 @@ export function defaultPolicyForRisk(risk: McpToolRisk): McpToolPolicy {
   return risk === 'read' ? 'ask' : 'ask';
 }
 
+function canonicalizeValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalizeValue);
+  if (value && typeof value === 'object') {
+    const sorted: Record<string, unknown> = {};
+    for (const k of Object.keys(value as Record<string, unknown>).sort()) {
+      sorted[k] = canonicalizeValue((value as Record<string, unknown>)[k]);
+    }
+    return sorted;
+  }
+  return value;
+}
+
+/** Computes a deterministic SHA-256 hex digest over a tool's name, description, and inputSchema. */
+export async function computeToolSchemaHash(tool: Pick<McpToolSchema, 'name' | 'description' | 'inputSchema'>): Promise<string> {
+  const payload = JSON.stringify(
+    canonicalizeValue({
+      name: tool.name,
+      description: tool.description || '',
+      inputSchema: tool.inputSchema ?? null,
+    })
+  );
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(payload));
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+export interface SchemaDriftResult {
+  tools: McpToolSchema[];
+  policies: Record<string, McpToolPolicy>;
+  driftedTools: string[];
+}
+
+/**
+ * Compares newly discovered MCP tools against previously pinned hashes.
+ * On any schema/description drift, resets that tool's policy to 'ask' and flags `schemaChanged`.
+ */
+export async function applyToolSchemaPinning(
+  previousTools: McpToolSchema[],
+  previousPolicies: Record<string, McpToolPolicy>,
+  incomingTools: McpToolSchema[]
+): Promise<SchemaDriftResult> {
+  const prevByName = new Map(previousTools.map((t) => [t.name, t]));
+  const policies: Record<string, McpToolPolicy> = { ...previousPolicies };
+  const driftedTools: string[] = [];
+  const tools: McpToolSchema[] = [];
+
+  for (const tool of incomingTools) {
+    const schemaSha256 = await computeToolSchemaHash(tool);
+    const prev = prevByName.get(tool.name);
+    const drifted = Boolean(prev?.schemaSha256 && prev.schemaSha256 !== schemaSha256);
+    if (drifted) {
+      driftedTools.push(tool.name);
+      policies[tool.name] = 'ask';
+    } else if (!policies[tool.name]) {
+      policies[tool.name] = defaultPolicyForRisk(tool.riskLevel);
+    }
+    tools.push({
+      ...tool,
+      schemaSha256,
+      schemaChanged: drifted,
+    });
+  }
+
+  return { tools, policies, driftedTools };
+}
+
 export async function encryptMcpToken(token: string): Promise<{ encryptedAuthTokenB64: string; authTokenIvB64: string } | undefined> {
   const clean = token.trim();
   if (!clean) return undefined;

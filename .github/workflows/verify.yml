@@ -56,3 +56,21 @@ jobs:
             playwright-report/
             test-results/
           retention-days: 7
+
+  selfhost-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Frozen install (for backup/restore verification scripts)
+        run: npm ci
+
+      - name: Run Docker self-host backup & restore smoke test
+        run: bash scripts/selfhost-smoke.sh

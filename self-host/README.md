@@ -25,14 +25,17 @@ docker compose --profile turn up -d
 
 ## 2. Running Directly Without Docker
 
-Requires Node.js 20+:
+Requires Node.js 22+ and a build from the repository root (`dist-server/server.mjs` is the single authoritative server bundle compiled from `server.ts` + `src/server/*`; the legacy duplicate `self-host/server.mjs` has been retired):
 
 ```bash
-npm install --omit=dev
+# From the repository root:
+npm ci
+npm run build:server
+
 export AFNO_SYNC_TOKEN="$(openssl rand -hex 32)"
 export AFNO_REQUIRE_AUTH=true
 export AFNO_DATA_DIR="./data"
-node server.mjs
+node dist-server/server.mjs
 ```
 
 ## 3. Token Authentication & Rotation
