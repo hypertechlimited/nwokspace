@@ -130,13 +130,22 @@ async function startServer(): Promise<void> {
 
   // Security headers: explicit preview vs production framing/CSP policy
   const SHELL_CSP =
-    "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https:; connect-src 'self' https: wss: http://127.0.0.1:* http://localhost:*; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+    "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https:; connect-src 'self' https: wss: http://127.0.0.1:* http://localhost:*; worker-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
 
   app.use((req: Request, res: Response, next: NextFunction) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+    res.setHeader('X-DNS-Prefetch-Control', 'off');
     res.setHeader('Permissions-Policy', 'geolocation=(self), camera=(self), microphone=(self)');
+
+    const forwardedProto = String(req.headers['x-forwarded-proto'] ?? '')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    if (process.env.NODE_ENV === 'production' && (req.secure || forwardedProto === 'https')) {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
 
     if (req.path.startsWith('/v1/')) {
       res.setHeader('Cache-Control', 'no-store');
@@ -155,6 +164,7 @@ async function startServer(): Promise<void> {
       }
     } else if (DEPLOY_MODE !== 'preview') {
       res.setHeader('X-Frame-Options', 'DENY');
+      res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
       res.setHeader('Content-Security-Policy', SHELL_CSP);
     }
     next();

@@ -338,8 +338,34 @@ export default function App() {
         clearInviteHashFromLocation();
       }
       // Handle incoming PWA Web Share Target payload (?share=1&title=...&text=...&url=...)
+      // and PWA app shortcut deep links (?module=docs|drive|vault|capture|...)
       try {
         const params = new URLSearchParams(window.location.search);
+        let shouldCleanQuery = false;
+        const requestedModule = params.get('module');
+        const allowedModules: ReadonlySet<string> = new Set<WorkspaceModule>([
+          'home',
+          'inbox',
+          'calendar',
+          'docs',
+          'sheets',
+          'boards',
+          'talk',
+          'drive',
+          'photos',
+          'capture',
+          'wallet',
+          'activity',
+          'harness',
+          'trash',
+          'contacts',
+          'vault',
+          'settings',
+        ]);
+        if (requestedModule && allowedModules.has(requestedModule)) {
+          setActiveModule(requestedModule as WorkspaceModule);
+          shouldCleanQuery = true;
+        }
         if (params.get('share') === '1') {
           const shareTitle = params.get('title') ?? '';
           const shareBody = [params.get('text'), params.get('url')].filter(Boolean).join('\n');
@@ -347,6 +373,9 @@ export default function App() {
             void saveSecureDraft('quick-capture', { title: shareTitle, body: shareBody });
             setQuickCaptureOpen(true);
           }
+          shouldCleanQuery = true;
+        }
+        if (shouldCleanQuery) {
           window.history.replaceState(null, '', window.location.pathname + window.location.hash);
         }
       } catch {

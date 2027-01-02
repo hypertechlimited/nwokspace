@@ -634,7 +634,7 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
       <div className="flex min-w-0 flex-1 flex-col">
         {/* 44px Flush Top Header Bar */}
         <header
-          className="nw-safe-top flex min-h-[44px] shrink-0 items-center justify-between gap-2 border-b px-3 sm:gap-4 sm:px-4"
+          className="nw-safe-top nw-wco-drag flex min-h-[44px] shrink-0 items-center justify-between gap-2 border-b px-3 sm:gap-4 sm:px-4"
           style={{
             backgroundColor: 'var(--bg-canvas)',
             borderColor: 'var(--border-hairline)',
