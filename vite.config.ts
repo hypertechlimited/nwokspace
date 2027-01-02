@@ -25,8 +25,43 @@ export default defineConfig(() => {
           theme_color: '#08090A',
           background_color: '#08090A',
           display: 'standalone',
+          display_override: ['window-controls-overlay', 'standalone', 'minimal-ui'],
+          categories: ['productivity', 'utilities'],
+          launch_handler: {
+            client_mode: ['navigate-existing', 'auto'],
+          },
           start_url: base,
           scope: base,
+          shortcuts: [
+            {
+              name: 'Docs',
+              short_name: 'Docs',
+              description: 'Open Afno Docs',
+              url: `${base}?module=docs`,
+              icons: [{src: `${base}pwa-192x192.png`, sizes: '192x192', type: 'image/png'}],
+            },
+            {
+              name: 'Drive',
+              short_name: 'Drive',
+              description: 'Open Afno Drive',
+              url: `${base}?module=drive`,
+              icons: [{src: `${base}pwa-192x192.png`, sizes: '192x192', type: 'image/png'}],
+            },
+            {
+              name: 'Vault',
+              short_name: 'Vault',
+              description: 'Open encrypted Vault',
+              url: `${base}?module=vault`,
+              icons: [{src: `${base}pwa-192x192.png`, sizes: '192x192', type: 'image/png'}],
+            },
+            {
+              name: 'Capture',
+              short_name: 'Capture',
+              description: 'Quick local capture',
+              url: `${base}?module=capture`,
+              icons: [{src: `${base}pwa-192x192.png`, sizes: '192x192', type: 'image/png'}],
+            },
+          ],
           share_target: {
             action: `${base}?share=1`,
             method: 'GET',

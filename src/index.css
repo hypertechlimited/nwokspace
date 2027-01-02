@@ -283,6 +283,8 @@ body,
   font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+  -webkit-tap-highlight-color: transparent;
+  overscroll-behavior: none;
   text-rendering: optimizeLegibility;
 }
 
@@ -920,4 +922,47 @@ input[type='checkbox'] {
   container-type: inline-size;
 }
 
+/* Native safe-area helpers for standalone mobile & notched displays */
+.nw-safe-top {
+  padding-top: env(safe-area-inset-top, 0px);
+}
 
+.nw-safe-bottom {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.nw-safe-x {
+  padding-left: env(safe-area-inset-left, 0px);
+  padding-right: env(safe-area-inset-right, 0px);
+}
+
+/* Desktop PWA Window Controls Overlay helpers */
+@media (display-mode: window-controls-overlay) {
+  .nw-wco-drag {
+    -webkit-app-region: drag;
+  }
+
+  .nw-wco-no-drag,
+  .nw-wco-drag button,
+  .nw-wco-drag a,
+  .nw-wco-drag input,
+  .nw-wco-drag select,
+  .nw-wco-drag textarea,
+  .nw-wco-drag [role="button"] {
+    -webkit-app-region: no-drag;
+  }
+}
+
+/* Progressive View Transitions polish */
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation-duration: 180ms;
+  animation-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-old(root),
+  ::view-transition-new(root) {
+    animation-duration: 1ms;
+  }
+}
